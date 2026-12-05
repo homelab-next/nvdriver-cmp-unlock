@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #![cfg(feature = "loop-sketch")]
-
 // SPDX-License-Identifier: MIT
 // SKETCH: the kernel-side unlock loop for the nvdriver fork port. Depends on ONE new helper
 // (`execute_booter_with_payload`) that is not yet written in the fork; see UNRESOLVED below.
@@ -16,16 +15,15 @@
 //                              wpr_buf.mapping.address)
 //             .map_err(|e| { note(pci, NOTE_CMP_UNLOCK_FAIL, e.into()); status_errno(NV_ERR_GENERIC) })?;
 //     }
-
 #![allow(dead_code)]
 
 use crate::{
-    FB_GEOMETRY_8GB_TO_64GB, FB_GEOMETRY_10GB_TO_40GB, PCI_DEVICE_CMP_170HX_8GB,
-    PCI_DEVICE_CMP_170HX_10GB, PLM_TABLE, PAYLOAD_SIZE, REG_FBPA_CFG1, REG_MMU_LMR, REG_SS0,
-    REG_SS1, WPR2_HI_ADDR, WPR2_LO_ADDR, fill_payload,
+    fill_payload, FB_GEOMETRY_10GB_TO_40GB, FB_GEOMETRY_8GB_TO_64GB, PAYLOAD_SIZE,
+    PCI_DEVICE_CMP_170HX_10GB, PCI_DEVICE_CMP_170HX_8GB, PLM_TABLE, REG_FBPA_CFG1, REG_MMU_LMR,
+    REG_SS0, REG_SS1, WPR2_HI_ADDR, WPR2_LO_ADDR,
 };
-use nv_rs_core::gpu::gsp_falcon_hs::{BooterError, Tu102Context};
 use nv_rs_core::gpu::gsp_booter_ga100::BooterUcode;
+use nv_rs_core::gpu::gsp_falcon_hs::{BooterError, Tu102Context};
 use nv_rs_core::sequencer::SequencerHost;
 
 /// One 0xf800-byte payload scratch, re-used across all 12 runs. Lives in the module's .bss, not
@@ -65,7 +63,11 @@ fn plm_open<H: SequencerHost>(h: &mut H, ctx: &Tu102Context, addr: u32, target: 
 /// one change.
 extern "Rust" {
     fn execute_booter_with_payload<H: SequencerHost>(
-        h: &mut H, ctx: &Tu102Context, ucode: &BooterUcode, payload: &[u8], wpr_meta_pa: u64,
+        h: &mut H,
+        ctx: &Tu102Context,
+        ucode: &BooterUcode,
+        payload: &[u8],
+        wpr_meta_pa: u64,
     ) -> Result<nv_rs_core::gpu::gsp_falcon_hs::HsOutcome, BooterError>;
 }
 
@@ -85,7 +87,7 @@ impl From<UnlockError> for i32 {
     fn from(e: UnlockError) -> i32 {
         match e {
             UnlockError::BooterFailed(i) => 0x1000 | i as i32,
-            UnlockError::Readback(i)     => 0x2000 | i as i32,
+            UnlockError::Readback(i) => 0x2000 | i as i32,
             UnlockError::GeometryWriteback => 0x3000,
         }
     }
@@ -96,7 +98,7 @@ impl From<UnlockError> for i32 {
 /// module param may force unlock on other GA100 SKUs for dev; the caller checks that separately.
 pub fn geometry_for_device(pci_device_id: u16) -> Option<&'static crate::FbGeometry> {
     match pci_device_id {
-        PCI_DEVICE_CMP_170HX_8GB  => Some(&FB_GEOMETRY_8GB_TO_64GB),
+        PCI_DEVICE_CMP_170HX_8GB => Some(&FB_GEOMETRY_8GB_TO_64GB),
         PCI_DEVICE_CMP_170HX_10GB => Some(&FB_GEOMETRY_10GB_TO_40GB),
         _ => None,
     }
@@ -117,12 +119,15 @@ pub fn geometry_for_device(pci_device_id: u16) -> Option<&'static crate::FbGeome
 /// After every PLM is open, write SS0, SS1, FBPA_CFG1, MMU_LMR directly and read them back. A
 /// write-back mismatch on any of them is `GeometryWriteback`.
 pub fn run<H: SequencerHost>(
-    h: &mut H, ctx: &Tu102Context, ucode: &BooterUcode, wpr_meta_pa: u64,
+    h: &mut H,
+    ctx: &Tu102Context,
+    ucode: &BooterUcode,
+    wpr_meta_pa: u64,
     pci_device_id: u16,
 ) -> Result<(), UnlockError> {
     let geom = match geometry_for_device(pci_device_id) {
         Some(g) => g,
-        None => return Ok(()),   // not a CMP 170HX; nothing to do (upstream unaffected)
+        None => return Ok(()), // not a CMP 170HX; nothing to do (upstream unaffected)
     };
 
     // WPR2 save (best effort; the fork's `rd` returns Err on a PRI error, which we treat as 0).
@@ -136,10 +141,12 @@ pub fn run<H: SequencerHost>(
             let _ = nv_rs_core::gpu::gsp_falcon_hs::wr(h, &ctx.gsp, WPR2_LO_ADDR, wpr_lo);
             let _ = nv_rs_core::gpu::gsp_falcon_hs::wr(h, &ctx.gsp, WPR2_HI_ADDR, wpr_hi);
             // SAFETY: single-caller, held under &mut H, scratch buffer re-used.
-            let payload = unsafe {
-                fill_payload(&mut PAYLOAD_SCRATCH, plm.addr, plm.value)
-            };
-            if unsafe { execute_booter_with_payload(h, ctx, ucode, payload.as_slice(), wpr_meta_pa) }.is_err() {
+            let payload = unsafe { fill_payload(&mut PAYLOAD_SCRATCH, plm.addr, plm.value) };
+            if unsafe {
+                execute_booter_with_payload(h, ctx, ucode, payload.as_slice(), wpr_meta_pa)
+            }
+            .is_err()
+            {
                 continue;
             }
             if plm_open(h, ctx, plm.addr, plm.value) {
@@ -156,10 +163,14 @@ pub fn run<H: SequencerHost>(
     let _ = nv_rs_core::gpu::gsp_falcon_hs::wr(h, &ctx.gsp, WPR2_LO_ADDR, wpr_lo);
     let _ = nv_rs_core::gpu::gsp_falcon_hs::wr(h, &ctx.gsp, WPR2_HI_ADDR, wpr_hi);
 
-    nv_rs_core::gpu::gsp_falcon_hs::wr(h, &ctx.gsp, REG_SS0,       geom.ss0      ).map_err(|_| UnlockError::GeometryWriteback)?;
-    nv_rs_core::gpu::gsp_falcon_hs::wr(h, &ctx.gsp, REG_SS1,       geom.ss1      ).map_err(|_| UnlockError::GeometryWriteback)?;
-    nv_rs_core::gpu::gsp_falcon_hs::wr(h, &ctx.gsp, REG_FBPA_CFG1, geom.fbpa_cfg1).map_err(|_| UnlockError::GeometryWriteback)?;
-    nv_rs_core::gpu::gsp_falcon_hs::wr(h, &ctx.gsp, REG_MMU_LMR,   geom.mmu_lmr  ).map_err(|_| UnlockError::GeometryWriteback)?;
+    nv_rs_core::gpu::gsp_falcon_hs::wr(h, &ctx.gsp, REG_SS0, geom.ss0)
+        .map_err(|_| UnlockError::GeometryWriteback)?;
+    nv_rs_core::gpu::gsp_falcon_hs::wr(h, &ctx.gsp, REG_SS1, geom.ss1)
+        .map_err(|_| UnlockError::GeometryWriteback)?;
+    nv_rs_core::gpu::gsp_falcon_hs::wr(h, &ctx.gsp, REG_FBPA_CFG1, geom.fbpa_cfg1)
+        .map_err(|_| UnlockError::GeometryWriteback)?;
+    nv_rs_core::gpu::gsp_falcon_hs::wr(h, &ctx.gsp, REG_MMU_LMR, geom.mmu_lmr)
+        .map_err(|_| UnlockError::GeometryWriteback)?;
 
     // Readback-check so a silent PLM failure does not sail through: if FBPA_CFG1 did not take,
     // one of the PLMs is still closed and we must NOT boot GSP-RM on a partially-unlocked state.

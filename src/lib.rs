@@ -31,32 +31,80 @@ const FILL_DWORD: u32 = 0x000004a7;
 const MAGIC: u32 = 0xc0deca7e;
 
 /// PCI device IDs of the two CMP 170HX SKUs this unlock targets.
-pub const PCI_DEVICE_CMP_170HX_8GB:  u16 = 0x20c2;
+pub const PCI_DEVICE_CMP_170HX_8GB: u16 = 0x20c2;
 pub const PCI_DEVICE_CMP_170HX_10GB: u16 = 0x2082;
 
 /// One Privilege Level Mask register to be opened at boot. Opened in the order here.
 #[derive(Copy, Clone, Debug)]
 pub struct PlmEntry {
-    pub addr:  u32,
+    pub addr: u32,
     pub value: u32,
-    pub name:  &'static str,
+    pub name: &'static str,
 }
 
 /// The 12 PLMs cmpunlocker opens before writing the memory-geometry registers. Order matches the
 /// upstream patch's own table (plmTable[]) so a divergence shows up in a diff.
 pub const PLM_TABLE: [PlmEntry; 12] = [
-    PlmEntry { addr: 0x001fa7cc, value: 0xfffff0ff, name: "WPR_CFG"       },
-    PlmEntry { addr: 0x009a0148, value: 0xffffffff, name: "FBPA"          },
-    PlmEntry { addr: 0x001fa7c4, value: 0xffffffff, name: "WPR"           },
-    PlmEntry { addr: 0x00823804, value: 0xffffffff, name: "FEAT"          },
-    PlmEntry { addr: 0x00088ff4, value: 0xffffffff, name: "XVE"           },
-    PlmEntry { addr: 0x00088ab4, value: 0xffffffff, name: "XVE_B"         },
-    PlmEntry { addr: 0x00088ff8, value: 0xffffffff, name: "XVE_C"         },
-    PlmEntry { addr: 0x00823b00, value: 0xffffffff, name: "FEAT2"         },
-    PlmEntry { addr: 0x008200fc, value: 0xffffffff, name: "OPT_PLM"       },
-    PlmEntry { addr: 0x008200d8, value: 0xffffffff, name: "RECONFIG_PLM"  },
-    PlmEntry { addr: 0x0000c840, value: 0xffffffff, name: "PJTAG_PLM"     },
-    PlmEntry { addr: 0x0000c848, value: 0xffffffff, name: "PJTAG_SEC_PLM" },
+    PlmEntry {
+        addr: 0x001fa7cc,
+        value: 0xfffff0ff,
+        name: "WPR_CFG",
+    },
+    PlmEntry {
+        addr: 0x009a0148,
+        value: 0xffffffff,
+        name: "FBPA",
+    },
+    PlmEntry {
+        addr: 0x001fa7c4,
+        value: 0xffffffff,
+        name: "WPR",
+    },
+    PlmEntry {
+        addr: 0x00823804,
+        value: 0xffffffff,
+        name: "FEAT",
+    },
+    PlmEntry {
+        addr: 0x00088ff4,
+        value: 0xffffffff,
+        name: "XVE",
+    },
+    PlmEntry {
+        addr: 0x00088ab4,
+        value: 0xffffffff,
+        name: "XVE_B",
+    },
+    PlmEntry {
+        addr: 0x00088ff8,
+        value: 0xffffffff,
+        name: "XVE_C",
+    },
+    PlmEntry {
+        addr: 0x00823b00,
+        value: 0xffffffff,
+        name: "FEAT2",
+    },
+    PlmEntry {
+        addr: 0x008200fc,
+        value: 0xffffffff,
+        name: "OPT_PLM",
+    },
+    PlmEntry {
+        addr: 0x008200d8,
+        value: 0xffffffff,
+        name: "RECONFIG_PLM",
+    },
+    PlmEntry {
+        addr: 0x0000c840,
+        value: 0xffffffff,
+        name: "PJTAG_PLM",
+    },
+    PlmEntry {
+        addr: 0x0000c848,
+        value: 0xffffffff,
+        name: "PJTAG_SEC_PLM",
+    },
 ];
 
 /// WPR2 LO/HI register addresses - saved before each booter run and restored before the next,
@@ -67,21 +115,27 @@ pub const WPR2_HI_ADDR: u32 = 0x001fa828;
 /// SM speed-select / FBPA memory-geometry writes done AFTER all PLMs open. Per cmpunlocker
 /// common/constants.yaml.
 pub struct FbGeometry {
-    pub ss0:        u32,  // 0x0082381c
-    pub ss1:        u32,  // 0x00823820
-    pub fbpa_cfg1:  u32,  // 0x009a0204
-    pub mmu_lmr:    u32,  // 0x00100ce0
+    pub ss0: u32,       // 0x0082381c
+    pub ss1: u32,       // 0x00823820
+    pub fbpa_cfg1: u32, // 0x009a0204
+    pub mmu_lmr: u32,   // 0x00100ce0
 }
-pub const FB_GEOMETRY_8GB_TO_64GB:  FbGeometry = FbGeometry {
-    ss0: 0x88888888, ss1: 0x00000008, fbpa_cfg1: 0x02779000, mmu_lmr: 0x0000020B,
+pub const FB_GEOMETRY_8GB_TO_64GB: FbGeometry = FbGeometry {
+    ss0: 0x88888888,
+    ss1: 0x00000008,
+    fbpa_cfg1: 0x02779000,
+    mmu_lmr: 0x0000020B,
 };
 pub const FB_GEOMETRY_10GB_TO_40GB: FbGeometry = FbGeometry {
-    ss0: 0x88888888, ss1: 0x00000008, fbpa_cfg1: 0x02669000, mmu_lmr: 0x0000028A,
+    ss0: 0x88888888,
+    ss1: 0x00000008,
+    fbpa_cfg1: 0x02669000,
+    mmu_lmr: 0x0000028A,
 };
-pub const REG_SS0:       u32 = 0x0082381c;
-pub const REG_SS1:       u32 = 0x00823820;
+pub const REG_SS0: u32 = 0x0082381c;
+pub const REG_SS1: u32 = 0x00823820;
 pub const REG_FBPA_CFG1: u32 = 0x009a0204;
-pub const REG_MMU_LMR:   u32 = 0x00100ce0;
+pub const REG_MMU_LMR: u32 = 0x00100ce0;
 
 #[inline(always)]
 fn put32(buf: &mut [u8], off: usize, val: u32) {
@@ -96,7 +150,11 @@ fn put32(buf: &mut [u8], off: usize, val: u32) {
 /// debug path reads. The write it performs is: *(u32 *)write_addr = write_value, before validating
 /// the (invalid) signature and bailing out. Running the booter again with different (addr,value)
 /// opens the next PLM; see PLM_TABLE above.
-pub fn fill_payload(buf: &mut [u8; PAYLOAD_SIZE], write_addr: u32, write_value: u32) -> &mut [u8; PAYLOAD_SIZE] {
+pub fn fill_payload(
+    buf: &mut [u8; PAYLOAD_SIZE],
+    write_addr: u32,
+    write_value: u32,
+) -> &mut [u8; PAYLOAD_SIZE] {
     // Pre-fill every DWORD with FILL_DWORD (0x000004a7). The HS Booter rejects any word it does
     // not know; this value is a benign noise pattern the debug path ignores.
     let mut i = 0;
@@ -149,7 +207,9 @@ mod tests {
         assert_eq!(PLM_TABLE[11].value, 0xffffffff);
         assert_eq!(PLM_TABLE[11].name, "PJTAG_SEC_PLM");
         for (i, e) in PLM_TABLE.iter().enumerate() {
-            if i == 0 { continue; }
+            if i == 0 {
+                continue;
+            }
             assert_eq!(e.value, 0xffffffff, "{} must open with 0xffffffff", e.name);
         }
     }
@@ -159,13 +219,28 @@ mod tests {
         let mut buf = [0u8; PAYLOAD_SIZE];
         fill_payload(&mut buf, 0x001fa7cc, 0xfffff0ff);
         // write_value at 0xf754, write_addr at 0xf76c, both little-endian.
-        assert_eq!(u32::from_le_bytes([buf[0xf754], buf[0xf755], buf[0xf756], buf[0xf757]]), 0xfffff0ff);
-        assert_eq!(u32::from_le_bytes([buf[0xf76c], buf[0xf76d], buf[0xf76e], buf[0xf76f]]), 0x001fa7cc);
+        assert_eq!(
+            u32::from_le_bytes([buf[0xf754], buf[0xf755], buf[0xf756], buf[0xf757]]),
+            0xfffff0ff
+        );
+        assert_eq!(
+            u32::from_le_bytes([buf[0xf76c], buf[0xf76d], buf[0xf76e], buf[0xf76f]]),
+            0x001fa7cc
+        );
         // Magic token at the fixed slots.
-        assert_eq!(u32::from_le_bytes([buf[0xf758], buf[0xf759], buf[0xf75a], buf[0xf75b]]), MAGIC);
-        assert_eq!(u32::from_le_bytes([buf[0x5b40], buf[0x5b41], buf[0x5b42], buf[0x5b43]]), MAGIC);
+        assert_eq!(
+            u32::from_le_bytes([buf[0xf758], buf[0xf759], buf[0xf75a], buf[0xf75b]]),
+            MAGIC
+        );
+        assert_eq!(
+            u32::from_le_bytes([buf[0x5b40], buf[0x5b41], buf[0x5b42], buf[0x5b43]]),
+            MAGIC
+        );
         // Noise fill present where no stamp was placed (0x100 is not in the fixed slots).
-        assert_eq!(u32::from_le_bytes([buf[0x100], buf[0x101], buf[0x102], buf[0x103]]), FILL_DWORD);
+        assert_eq!(
+            u32::from_le_bytes([buf[0x100], buf[0x101], buf[0x102], buf[0x103]]),
+            FILL_DWORD
+        );
     }
 
     #[test]
@@ -179,8 +254,8 @@ mod tests {
     #[test]
     fn geometry_constants_match_upstream() {
         assert_eq!(FB_GEOMETRY_8GB_TO_64GB.fbpa_cfg1, 0x02779000);
-        assert_eq!(FB_GEOMETRY_8GB_TO_64GB.mmu_lmr,   0x0000020B);
+        assert_eq!(FB_GEOMETRY_8GB_TO_64GB.mmu_lmr, 0x0000020B);
         assert_eq!(FB_GEOMETRY_10GB_TO_40GB.fbpa_cfg1, 0x02669000);
-        assert_eq!(FB_GEOMETRY_10GB_TO_40GB.mmu_lmr,   0x0000028A);
+        assert_eq!(FB_GEOMETRY_10GB_TO_40GB.mmu_lmr, 0x0000028A);
     }
 }

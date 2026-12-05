@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: MIT
+# CI: build and test the standalone data layer. The feature-gated loop sketch (depends on
+# nvdriver-internal traits) is not built here; its integration lives in a nvdriver fork.
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v5.0.0
+
+      - name: Install the Rust toolchain pinned by rust-toolchain.toml
+        run: |
+          # The toolchain is pinned to nvdriver's 1.100.0 so a build here matches a build in
+          # the kernel module. rustup on the Ubuntu runner reads rust-toolchain.toml itself.
+          rustup show active-toolchain || rustup toolchain install
+
+      - name: cargo fmt --check
+        run: cargo fmt --check
+
+      - name: cargo clippy --no-deps
+        run: cargo clippy --no-deps --all-targets -- -D warnings
+
+      - name: cargo test (default features, no_std where applicable)
+        run: cargo test --quiet
+
+      - name: cargo build --features loop-sketch (expected to FAIL - needs nvdriver crates)
+        continue-on-error: true
+        run: |
+          set +e
+          out=$(cargo check --features loop-sketch 2>&1)
+          rc=$?
+          echo "$out" | head -40
+          if [ $rc -eq 0 ]; then
+            echo "::warning title=loop-sketch unexpectedly built::the sketch's extern crate deps should be unresolved on a standalone build"
+          fi
+          exit 0

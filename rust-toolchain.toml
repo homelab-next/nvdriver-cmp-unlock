@@ -1,0 +1,6 @@
+# Pin matches nvdriver's rust-toolchain.toml so a build here matches a build in the kernel module.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-unknown-none"]
