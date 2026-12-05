@@ -38,8 +38,29 @@ See `PORT-PLAN.md` for the full design and `src/lib.rs` for the ported data laye
 **Not for production.** Writes privilege-protected registers during GSP boot; a wrong value can
 hang the card or the host. Testing happens in a VFIO VM only.
 
+## Credits
+
+This port stands on three pieces of prior work, each with the license it ships under:
+
+- **[amoghmunikote/cmpunlocker](https://github.com/amoghmunikote/cmpunlocker)** (Apache-2.0),
+  the original CMP 170HX FB unlock — the SEC2 debug write, the 12-PLM table, the 0xf800
+  payload shape, the geometry constants, and the readback gate. The Rust here is a
+  clean-room translation of that mechanism onto nvdriver's boot path, not a reuse of its
+  code; the data (register addresses, PLM values, FBPA_CFG1/SS0/SS1/MMU_LMR/PAYLOAD bytes)
+  is factual and credited to that project.
+- **[nvdriver/nvdriver](https://github.com/nvdriver/nvdriver)** (MIT), the Rust clean-room
+  NVIDIA kernel driver family. The patches here apply against this tree's API
+  (`prepare_gsp_boot_for_abi`, `execute_booter_load`, `GspBootConfig`, `DmaBuffer`).
+- **[darkmaniac7/nvdriver-ga100-cmp](https://github.com/darkmaniac7/nvdriver-ga100-cmp)** (MIT),
+  the GA100 fork of nvdriver that already boots CMP 170HX GPUs under GSP-RM 580/615. Patch
+  0001/0002 are authored against this tree (`ga100-ampere` branch @ `46464163`); the
+  upstream `nvdriver/nvdriver` tree does not boot GA100 as of 2026-12-04, so we target the
+  fork for now and plan to rebase once upstream picks up GA100 support.
+
+Thank you to each author for making this possible.
+
 ## License
 
-MIT. Upstream `cmpunlocker` is Apache-2.0; nvdriver and its forks are MIT. The ported data
-(register addresses, geometry constants, PLM table, payload bytes) is factual; the Rust
-implementation here is clean-room.
+MIT. The ported data (register addresses, geometry constants, PLM table, payload bytes) is
+factual and credited to amoghmunikote/cmpunlocker above; the Rust implementation here is
+clean-room.

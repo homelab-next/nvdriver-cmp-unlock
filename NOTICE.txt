@@ -1,0 +1,25 @@
+nvdriver-cmp-unlock
+
+This project is MIT licensed.  It ports the CMP 170HX HBM-unlock mechanism
+from amoghmunikote/cmpunlocker into the nvdriver family of Rust kernel
+drivers, and ships patches that apply against darkmaniac7's GA100 fork.
+
+Prior work this port builds on:
+
+  amoghmunikote/cmpunlocker  Apache-2.0  https://github.com/amoghmunikote/cmpunlocker
+    SEC2 debug-write mechanism, 12-PLM unlock table, 0xf800 payload shape,
+    geometry constants, readback gate.  Clean-room translated here; no
+    code is copied.  The data (register addresses, PLM values, geometry
+    bytes) is factual and credited above.
+
+  nvdriver/nvdriver          MIT         https://github.com/nvdriver/nvdriver
+    The upstream Rust clean-room NVIDIA kernel driver.  The patches here
+    extend its API (prepare_gsp_boot_for_abi signature_override) and use
+    it as a Cargo dependency.
+
+  darkmaniac7/nvdriver-ga100-cmp  MIT    https://github.com/darkmaniac7/nvdriver-ga100-cmp
+    GA100 fork of nvdriver that boots CMP 170HX under GSP-RM 580/615.
+    patches/0001 and patches/0002 are authored against this tree's
+    ga100-ampere branch at commit 46464163 (2026-12-05).
+
+Thank you to each author for making this possible.
