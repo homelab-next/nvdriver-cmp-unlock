@@ -18,10 +18,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v5.0.0
-        with:
-          ref: ${{ github.ref }}
-          fetch-depth: 1
+      # NOTE: actions/checkout initialises its repo as sha1 and this repo is sha256 (private
+      # SHA-256 repo). That mismatches the remote and the fetch fails. Do the clone manually.
+      - name: Clone (sha256 repo, manual to avoid actions/checkout sha1 init)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.head_ref || github.ref_name }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${REF}"
+          git checkout --detach FETCH_HEAD
 
       - name: Install the Rust toolchain pinned by rust-toolchain.toml
         run: |
