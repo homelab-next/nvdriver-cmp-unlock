@@ -5,19 +5,34 @@ unlock into the [nvdriver/nvdriver](https://github.com/nvdriver/nvdriver) Rust N
 family (including the [darkmaniac7/nvdriver-ga100-cmp](https://github.com/darkmaniac7/nvdriver-ga100-cmp)
 GA100 fork that already boots CMP 170HX GPUs under GSP-RM 580/615).
 
-**Status 2026-12-05:** payload crafter + PLM table + geometry constants are standalone Rust
-(`#![no_std]`, no `alloc`, no `unsafe`, 4/4 unit tests pass). The kernel-side unlock loop is in
-`src/loop_sketch.rs` (feature-gated, `loop-sketch`). Both fork-side changes needed to wire this
-up are shipped as patch files in `patches/`:
+**Status 2026-12-05: END-TO-END UNLOCK VALIDATED ON VM 149.** Full chain works:
+`nvidia_rs` with these patches opens the FBPA PLM via SEC2 Booter → writes FBPA_CFG1=0x02779000 /
+LMR=0x020B → `NOTE_CMP_UNLOCK_OK` fires → NVIDIA 580 proprietary attaches the unlocked card and
+reports 65536 MiB to `nvidia-smi` and to CUDA. llama.cpp qwen2.5-7b Q4_K_M runs at 3849 tok/s
+pp8192 / 126 tok/s tg1024 for 60 s sustained at 250 W, zero Xids.
 
-- `0001-gsp_transport-signature_override.patch` — adds a `signature_override: Option<(u64,u64)>`
-  parameter on `prepare_gsp_boot_for_abi`, defaulting to `None` (every production boot is
-  byte-identical). +19/-9 across 2 files.
-- `0002-gsp_bringup-cmp-unlock-call-site.patch` (DRAFT) — inserts the opt-in call site right
-  before `bootstrap_gsp_rm` in `boot_tu102_ga100` and makes this crate an optional dep gated by
-  the `cmp-unlock` Cargo feature. +69 across 2 files. Not yet built or smoke-tested; plan one
-  borrow-check fix-up round after the first `cargo build` attempt on VM 149, then a
-  boot+unlock test.
+**Role in the fleet architecture: UNLOCK BOOTSTRAP ONLY.** This fork is not the runtime
+driver — it has no CUDA. The fleet-wide runtime driver on CMP 170HX is **NVIDIA 580
+proprietary** (minimum version; 570 does not support CMP SKUs, confirmed on VM 149 same day with
+`RmInitAdapter failed 0x61:0x56:1770`). The split is:
+
+    boot:   modprobe nvidia_rs → open /dev/nvidia-rs-rmapi-gpuN → unlock runs → unbind
+    runtime: modprobe nvidia (580+) → CUDA serves the 64-GiB unlocked card
+
+The unbind step keeps `nvidia_rs` LOADED but not bound to the card — **do not `rmmod
+nvidia_rs`** after the unlock: `runtime_engines=1` pins the module, and fighting the pin
+corrupts WPR state so NVIDIA 580's GSP boot fails. The full 8-step handoff sequence is in
+`homelab-infra/dev/runbooks.yml` as RB-NEW (CMP 170HX unlock + NVIDIA 580 handoff).
+
+Patches landed (patches 0001-0008, apply in order against the nvdriver-fork):
+- `0001-gsp_transport-signature_override.patch` — adds `signature_override: Option<(u64,u64)>` to `prepare_gsp_boot_for_abi`.
+- `0002-gsp_bringup-cmp-unlock-call-site.patch` — opt-in call site before `bootstrap_gsp_rm` in `boot_tu102_ga100`.
+- `0003-gsp_bringup-try-dbg-booter.patch` — tried the DBG booter alone; left in for history.
+- `0004-gsp_bringup-diag-notes-mbox0-0x31.patch` — the diag notes that pinned down the real bug.
+- `0005-gsp_bringup-wpr-meta-once.patch` — populate WPR meta once before the loop, refill payload only.
+- `0006-gsp_bringup-reuse-sig_dma.patch` — reuse `bd.sig_dma` resized to 0xf800 for the payload buffer.
+- `0007-gsp_bringup-readback-always.patch` — **the critical fix**. The SEC2 Booter returns MBOX0=0x31 AFTER successfully performing the debug write (0x31 is a step counter, not an error). Original code treated `BooterError::Failed(0x31)` as hard failure and `continue`d without reading back the PLM, so the unlock was in fact succeeding but the loop bailed before confirming.
+- `0008-gsp_bringup-wpr-repop.patch` — re-read LMR + repopulate `state.wpr_meta.fb_size` and `state.ga100_boot_geom` after the unlock so GSP-RM sees the full 64 GiB.
 
 See `patches/README.md` for the apply flow and `PORT-PLAN.md` for the full design.
 
