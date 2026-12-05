@@ -1,5 +1,24 @@
 # patches/ — against the upstream nvdriver fork
 
+**2026-12-05: END-TO-END UNLOCK WORKING ON VM 149.** The 7-patch series
+applied in order to darkmaniac7/nvdriver-ga100-cmp @ `46464163`, built
+with `RUSTC_BOOTSTRAP=1` and `CONFIG_DEBUG_INFO_BTF_MODULES=`, loaded
+with the standard CMP 170HX params + the host-side cmp-bar1-unlock
+hookscript wired on VM 149, opens all 12 PLMs on the first attempt
+and writes FBPA_CFG1=0x02779000 (64 GiB geometry), MMU_LMR=0x0000020B,
+SS0=0x88888888, SS1=0x00000008. dmesg ends with
+
+    bringup note 0c8a0000 00000001   // NOTE_CMP_UNLOCK_OK
+
+which only fires on a FBPA_CFG1 readback matching the 64 GiB target.
+
+**The critical fix was patch 0007.** The SEC2 Booter returns
+`MBOX0 = 0x31` AFTER the debug write has already landed on the target
+PLM. 0x31 is a step counter, not an error. Earlier patches treated
+`BooterError::Failed(0x31)` as a hard failure and skipped the PLM
+readback, so we never saw the write had landed even though it had.
+
+
 Patches in this directory apply with `git am` against the fork at
 <https://github.com/darkmaniac7/nvdriver-ga100-cmp> (ga100-ampere branch).
 

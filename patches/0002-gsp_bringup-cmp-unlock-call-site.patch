@@ -1,7 +1,7 @@
 From cdc600ee6ec7a73e2c0b605d0b21c7704c3020d9 Mon Sep 17 00:00:00 2001
 From: "Claude Opus 4.7" <noreply@anthropic.com>
 Date: Sat, 5 Dec 2026 09:32:04 -0600
-Subject: [PATCH 2/5] gsp_bringup: CMP 170HX FB unlock -- verified builds,
+Subject: [PATCH 2/7] gsp_bringup: CMP 170HX FB unlock -- verified builds,
  runs, hits Readback(0)
 
 Supersedes the earlier DRAFT of this patch.  Built, linked, inserted, and

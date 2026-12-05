@@ -1,7 +1,7 @@
 From 469dccb2a9d68e6840afd3eb039a11f089d87395 Mon Sep 17 00:00:00 2001
 From: "Claude Opus 4.7" <noreply@anthropic.com>
 Date: Sat, 5 Dec 2026 10:49:38 -0600
-Subject: [PATCH 6/6] gsp_bringup: reuse bd.sig_dma for payload (resize +
+Subject: [PATCH 6/7] gsp_bringup: reuse bd.sig_dma for payload (resize +
  stock-sig restore)
 
 Mirror cmpunlocker's exact mechanism: it refills the EXISTING
