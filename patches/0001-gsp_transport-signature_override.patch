@@ -1,0 +1,123 @@
+From 56f0320c4be721f2e27356be52911468dfeb5906 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 4.7" <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 08:34:28 -0600
+Subject: [PATCH] gsp_transport: add signature_override to
+ prepare_gsp_boot_for_abi
+
+For the CMP 170HX FB unlock path (homelab-next/nvdriver-cmp-unlock), the
+Booter has to read a crafted 0xf800-byte payload in place of the firmware
+signature so its debug-path write can be aimed at an arbitrary PLM register.
+Previously the WPR meta always carried `(cfg.signature_dma, firmware_sig_len)`
+so the caller could not point the Booter elsewhere without replacing the
+firmware blob itself.
+
+Add an optional `signature_override: Option<(u64, u64)>` parameter: on Some,
+the (dma, bytes) pair replaces `cfg.signature_dma` and the firmware
+signature length in all three ArchFamily WPR meta inits (GA100, TU102,
+GH100). Every in-tree caller passes `None` so production boots are byte-
+identical to before.
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+---
+ src/nvidia/kernel/gsp_bringup.rs    |  4 ++--
+ src/nvidia/src/gpu/gsp_transport.rs | 24 +++++++++++++++++-------
+ 2 files changed, 19 insertions(+), 9 deletions(-)
+
+diff --git a/src/nvidia/kernel/gsp_bringup.rs b/src/nvidia/kernel/gsp_bringup.rs
+index 2c5d01c..c067810 100644
+--- a/src/nvidia/kernel/gsp_bringup.rs
++++ b/src/nvidia/kernel/gsp_bringup.rs
+@@ -8748,7 +8748,7 @@ fn boot_tu102_ga100(
+         max_poll_iters: GSP_BOOT_POLL_ITERS,
+         confidential_compute: false,
+     };
+-    gsp_transport::prepare_gsp_boot_for_abi(fw_bytes, &cfg, gsp_abi(), &mut state.wpr_meta).map_err(status_errno)?;
++    gsp_transport::prepare_gsp_boot_for_abi(fw_bytes, &cfg, gsp_abi(), &mut state.wpr_meta, None).map_err(status_errno)?;
+     state.ga100_boot_geom = Some(boot_geom);
+     crate::ga100_platform_hooks::compute_boot_wpr2_bounds_into(
+         &boot_geom,
+@@ -9926,7 +9926,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(),
+             confidential_compute: false,
+         };
+         let state = ws.as_mut();
+-        let _plan = gsp_transport::prepare_gsp_boot_for_abi(loaded.bytes(), &cfg, gsp_abi(), &mut state.wpr_meta)
++        let _plan = gsp_transport::prepare_gsp_boot_for_abi(loaded.bytes(), &cfg, gsp_abi(), &mut state.wpr_meta, None)
+             .map_err(status_errno)?;
+         state.wpr_meta.write_le_bytes(&mut state.wpr_bytes).ok_or(-22)?;
+         unsafe { dma.write_backing(&wpr_buf.backing, 0, &state.wpr_bytes) }.map_err(|e| e.0)?;
+diff --git a/src/nvidia/src/gpu/gsp_transport.rs b/src/nvidia/src/gpu/gsp_transport.rs
+index 1ed0470..50968ec 100644
+--- a/src/nvidia/src/gpu/gsp_transport.rs
++++ b/src/nvidia/src/gpu/gsp_transport.rs
+@@ -532,16 +532,23 @@ pub fn prepare_gsp_boot(
+     cfg: &GspBootConfig,
+     wpr_meta_out: &mut GspFwWprMeta,
+ ) -> Result<GspBootPlan, NvStatus> {
+-    prepare_gsp_boot_for_abi(fw_bytes, cfg, GspAbiVersion::R580, wpr_meta_out)
++    prepare_gsp_boot_for_abi(fw_bytes, cfg, GspAbiVersion::R580, wpr_meta_out, None)
+ }
+ 
+ /// ABI-parameterized version of [`prepare_gsp_boot`] validating `.fwversion` against `abi`.
++///
++/// `signature_override`, when `Some((dma, bytes))`, replaces `cfg.signature_dma` and the
++/// firmware's own signature length in the WPR meta's `sysmem_addr_of_signature` /
++/// `size_of_signature`. Used by the CMP 170HX FB unlock path to point the Booter at a
++/// crafted 0xf800-byte payload instead of the firmware's real signature. `None` on every
++/// production call keeps the behaviour identical to the original single-param form.
+ #[inline(never)]
+ pub fn prepare_gsp_boot_for_abi(
+     fw_bytes: &[u8],
+     cfg: &GspBootConfig,
+     abi: GspAbiVersion,
+     wpr_meta_out: &mut GspFwWprMeta,
++    signature_override: Option<(u64, u64)>,
+ ) -> Result<GspBootPlan, NvStatus> {
+     let profile = cfg.boot_id.profile().ok_or(NvStatus::NOT_SUPPORTED)?;
+     if !profile.family.uses_gsp_rm() || !profile.gsp_supported {
+@@ -561,6 +568,9 @@ pub fn prepare_gsp_boot_for_abi(
+         .ok_or(NvStatus(0x25))?;
+     let fwimage_bytes = fwimage.len() as u64;
+     let signature_bytes = signature.len() as u64;
++    // Override point for the CMP 170HX FB unlock: the Booter reads from (sig_dma, sig_bytes)
++    // instead of the firmware signature when `signature_override` is Some.
++    let (sig_dma, sig_bytes) = signature_override.unwrap_or((cfg.signature_dma, signature_bytes));
+     let radix3 = GspRadix3Layout::compute(fwimage_bytes).ok_or(NvStatus(0x5b))?;
+     let gsp_fw_heap_size = calculate_wpr_heap_size(cfg.fb_size, 0, 64, 512, u32::MAX, 0, 0);
+ 
+@@ -578,9 +588,9 @@ pub fn prepare_gsp_boot_for_abi(
+                 bootloader_code_offset: cfg.bootloader_code_offset,
+                 bootloader_data_offset: cfg.bootloader_data_offset,
+                 bootloader_manifest_offset: cfg.bootloader_manifest_offset,
+-                sysmem_addr_of_signature: cfg.signature_dma,
++                sysmem_addr_of_signature: sig_dma,
+                 // `_kgspCreateSignatureMemdesc` rounds the section up to 256 bytes.
+-                size_of_signature: signature_bytes.next_multiple_of(256),
++                size_of_signature: sig_bytes.next_multiple_of(256),
+             })
+             .ok_or(NvStatus(0x25))?
+         }
+@@ -598,8 +608,8 @@ pub fn prepare_gsp_boot_for_abi(
+                 bootloader_code_offset: 0,
+                 bootloader_data_offset: 0,
+                 bootloader_manifest_offset: 0,
+-                sysmem_addr_of_signature: cfg.signature_dma,
+-                size_of_signature: signature_bytes,
++                sysmem_addr_of_signature: sig_dma,
++                size_of_signature: sig_bytes,
+                 non_wpr_heap_size: 0x10_0000,
+                 gsp_fw_heap_size,
+                 sysmem_addr_of_crash_report: cfg.crash_report_dma,
+@@ -622,8 +632,8 @@ pub fn prepare_gsp_boot_for_abi(
+                 bootloader_code_offset: 0,
+                 bootloader_data_offset: 0,
+                 bootloader_manifest_offset: 0,
+-                sysmem_addr_of_signature: cfg.signature_dma,
+-                size_of_signature: signature_bytes,
++                sysmem_addr_of_signature: sig_dma,
++                size_of_signature: sig_bytes,
+                 non_wpr_heap_size: 0x10_0000,
+                 gsp_fw_heap_size,
+                 frts_size: 0x10_0000,
+-- 
+2.53.0
+

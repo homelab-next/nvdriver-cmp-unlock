@@ -1,20 +1,30 @@
 // SPDX-License-Identifier: MIT
 #![cfg(feature = "loop-sketch")]
-// SPDX-License-Identifier: MIT
-// SKETCH: the kernel-side unlock loop for the nvdriver fork port. Depends on ONE new helper
-// (`execute_booter_with_payload`) that is not yet written in the fork; see UNRESOLVED below.
-//
-// This file is a design sketch, not a drop-in. It will compile once the helper lands. It is
-// deliberately self-contained — no changes to existing fork call sites — so the integration PR
-// is small and reviewable.
+// The kernel-side unlock loop for the nvdriver fork port, feature-gated because it needs
+// `nv_rs_core::gpu::*` types that only resolve when this crate is pulled in as a Rust dep
+// by the fork. The one fork-side change it depends on — the signature_override param on
+// `prepare_gsp_boot_for_abi` — ships as `patches/0001-gsp_transport-signature_override.patch`.
 //
 // Use: in `src/nvidia/kernel/gsp_bringup.rs`, right before the `bootstrap_gsp_rm` call near
-// line 8811, add:
+// line 8808, after the WPR meta is written to sysmem:
 //     if cmp_unlock_fb(pci) {
-//         cmp_unlock_loop::run(&mut host, &ctx, gsp_booter_ga100::booter_load(debug),
-//                              wpr_buf.mapping.address)
-//             .map_err(|e| { note(pci, NOTE_CMP_UNLOCK_FAIL, e.into()); status_errno(NV_ERR_GENERIC) })?;
+//         cmp_unlock_loop::run(
+//             &mut host, &ctx, gsp_booter_ga100::booter_load(debug),
+//             wpr_buf.mapping.address, pci_device_id(pci),
+//             fw_bytes, &cfg, gsp_abi(), &mut state.wpr_meta, payload_buf.mapping.address,
+//         ).map_err(|e| { note(pci, NOTE_CMP_UNLOCK_FAIL, e.into()); status_errno(NV_ERR_GENERIC) })?;
+//         // Re-prepare the WPR meta WITHOUT signature_override so the real bootstrap runs
+//         // against the firmware signature. The payload_buf stays alive until here.
+//         gsp_transport::prepare_gsp_boot_for_abi(fw_bytes, &cfg, gsp_abi(), &mut state.wpr_meta, None)
+//             .map_err(status_errno)?;
+//         state.wpr_meta.write_le_bytes(&mut state.wpr_bytes).ok_or(-22)?;
+//         unsafe { dma.write_backing(&wpr_buf.backing, 0, &state.wpr_bytes) }.map_err(|e| e.0)?;
+//         dma.flush_backing(&wpr_buf.backing).map_err(|e| e.0)?;
 //     }
+//
+// `payload_buf` is a 0xf800-byte coherent DMA buffer the caller allocates with the fork's
+// `nv_rs_dma_alloc` wrapper (same pattern as `wpr_buf` a few lines above). A module param
+// `cmp_unlock_fb: bool = false` gates the whole block; opt-in only.
 #![allow(dead_code)]
 
 use crate::{
@@ -43,33 +53,15 @@ fn plm_open<H: SequencerHost>(h: &mut H, ctx: &Tu102Context, addr: u32, target: 
     }
 }
 
-/// UNRESOLVED (see PORT-PLAN.md section "Blocker"): the fork's `execute_booter_load` always
-/// patches `ucode.signatures[sig_index]` at `ucode.sig_patch_off`. For the CMP unlock we need to
-/// patch our own `payload` (0xf800 bytes) at the same offset instead. The cleanest fix is a new
-/// sibling of `execute_booter_load` in `src/nvidia/src/gpu/gsp_falcon_hs.rs` with this signature:
+/// Shipped path (patches/0001-gsp_transport-signature_override.patch): `prepare_gsp_boot_for_abi`
+/// takes `signature_override: Option<(u64 dma, u64 bytes)>`. For each PLM pass this crate's
+/// `fill_payload` writes the 0xf800-byte buffer, and the caller re-prepares the WPR meta with
+/// `Some((payload_dma, PAYLOAD_SIZE as u64))` so the Booter's debug write lands on that PLM's
+/// `(addr, value)`. Then `execute_booter_load` is called unmodified. A reset of SEC2 between
+/// attempts is owed by the kernel integration (see gsp_bringup.rs call site).
 ///
-///     pub fn execute_booter_with_payload<H: SequencerHost>(
-///         h: &mut H, ctx: &Tu102Context, ucode: &BooterUcode,
-///         payload: &[u8],                 // exactly PAYLOAD_SIZE bytes
-///         wpr_meta_pa: u64,
-///     ) -> Result<HsOutcome, BooterError>
-///
-/// Its body is `execute_booter_load`, but `execute_booter` is adapted to call a new internal
-/// `execute_hs_falcon_with_payload` that splices `payload` into the image at `ucode.sig_patch_off`
-/// rather than pulling the signature by `sig_index` (payloads are not signed and the HS Booter's
-/// debug path performs the write before signature validation would fail).
-///
-/// This file calls that helper by its stable name; the fork PR adds the helper and this file in
-/// one change.
-extern "Rust" {
-    fn execute_booter_with_payload<H: SequencerHost>(
-        h: &mut H,
-        ctx: &Tu102Context,
-        ucode: &BooterUcode,
-        payload: &[u8],
-        wpr_meta_pa: u64,
-    ) -> Result<nv_rs_core::gpu::gsp_falcon_hs::HsOutcome, BooterError>;
-}
+/// This file names the fork-side helpers by their public Rust paths (`nv_rs_core::gpu::*`)
+/// rather than externing a C ABI, so the kernel integration pulls this crate as a Rust dep.
 
 /// Reason a particular PLM could not be opened.
 #[derive(Copy, Clone, Debug)]
@@ -124,6 +116,12 @@ pub fn run<H: SequencerHost>(
     ucode: &BooterUcode,
     wpr_meta_pa: u64,
     pci_device_id: u16,
+    // inputs for the per-pass prepare_gsp_boot_for_abi re-prep
+    fw_bytes: &[u8],
+    cfg: &nv_rs_core::gpu::gsp_transport::GspBootConfig,
+    abi: nv_rs_core::gpu::gsp_transport::GspAbiVersion,
+    wpr_meta_out: &mut nv_rs_core::gpu::gsp_firmware::GspFwWprMeta,
+    payload_dma: u64,
 ) -> Result<(), UnlockError> {
     let geom = match geometry_for_device(pci_device_id) {
         Some(g) => g,
@@ -141,11 +139,23 @@ pub fn run<H: SequencerHost>(
             let _ = nv_rs_core::gpu::gsp_falcon_hs::wr(h, &ctx.gsp, WPR2_LO_ADDR, wpr_lo);
             let _ = nv_rs_core::gpu::gsp_falcon_hs::wr(h, &ctx.gsp, WPR2_HI_ADDR, wpr_hi);
             // SAFETY: single-caller, held under &mut H, scratch buffer re-used.
-            let payload = unsafe { fill_payload(&mut PAYLOAD_SCRATCH, plm.addr, plm.value) };
-            if unsafe {
-                execute_booter_with_payload(h, ctx, ucode, payload.as_slice(), wpr_meta_pa)
-            }
+            let _ = unsafe { fill_payload(&mut PAYLOAD_SCRATCH, plm.addr, plm.value) };
+            // Re-prepare the WPR meta with the crafted payload as the signature source so
+            // the Booter reads from (payload_dma, PAYLOAD_SIZE) instead of the firmware
+            // signature. prepare_gsp_boot_for_abi is cheap and does not touch MMIO.
+            if nv_rs_core::gpu::gsp_transport::prepare_gsp_boot_for_abi(
+                fw_bytes,
+                cfg,
+                abi,
+                wpr_meta_out,
+                Some((payload_dma, PAYLOAD_SIZE as u64)),
+            )
             .is_err()
+            {
+                return Err(UnlockError::BooterFailed(i as u8));
+            }
+            if nv_rs_core::gpu::gsp_falcon_hs::execute_booter_load(h, ctx, ucode, wpr_meta_pa)
+                .is_err()
             {
                 continue;
             }
