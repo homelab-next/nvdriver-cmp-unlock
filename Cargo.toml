@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# Standalone, testable data layer for the CMP 170HX 64 GB HBM unlock port into the nvdriver
+# (Rust open-source NVIDIA kernel driver) fork. The kernel integration SKETCH (see
+# src/loop_sketch.rs and PORT-PLAN.md) depends on nvdriver's internal traits and is kept
+# behind the `loop-sketch` feature so default builds compile standalone.
+[package]
+name = "nvdriver-cmp-unlock"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+description = "CMP 170HX 64 GB HBM unlock payload crafter + PLM table + geometry constants, ported from amoghmunikote/cmpunlocker for integration into nvdriver (nvdriver/nvdriver) and its forks."
+repository = "https://github.com/homelab-next/nvdriver-cmp-unlock"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+# Enables src/loop_sketch.rs; references nvdriver-internal traits (DmaAllocator,
+# SequencerHost, BooterUcode, Tu102Context) that are not published separately yet.
+loop-sketch = []
