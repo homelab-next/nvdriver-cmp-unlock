@@ -5,10 +5,21 @@ unlock into the [nvdriver/nvdriver](https://github.com/nvdriver/nvdriver) Rust N
 family (including the [darkmaniac7/nvdriver-ga100-cmp](https://github.com/darkmaniac7/nvdriver-ga100-cmp)
 GA100 fork that already boots CMP 170HX GPUs under GSP-RM 580/615).
 
-**Status 2026-12-04:** payload crafter + PLM table + geometry constants are standalone Rust
-(`#![no_std]`, no `alloc`, no `unsafe`, 4/4 unit tests pass). The kernel integration SKETCH
-(src/loop_sketch.rs) depends on nvdriver-internal traits and documents the one 15-line parameter
-addition (`signature_override`) that unblocks the full port in nvdriver's `prepare_gsp_boot_for_abi`.
+**Status 2026-12-05:** payload crafter + PLM table + geometry constants are standalone Rust
+(`#![no_std]`, no `alloc`, no `unsafe`, 4/4 unit tests pass). The kernel-side unlock loop is in
+`src/loop_sketch.rs` (feature-gated, `loop-sketch`). Both fork-side changes needed to wire this
+up are shipped as patch files in `patches/`:
+
+- `0001-gsp_transport-signature_override.patch` — adds a `signature_override: Option<(u64,u64)>`
+  parameter on `prepare_gsp_boot_for_abi`, defaulting to `None` (every production boot is
+  byte-identical). +19/-9 across 2 files.
+- `0002-gsp_bringup-cmp-unlock-call-site.patch` (DRAFT) — inserts the opt-in call site right
+  before `bootstrap_gsp_rm` in `boot_tu102_ga100` and makes this crate an optional dep gated by
+  the `cmp-unlock` Cargo feature. +69 across 2 files. Not yet built or smoke-tested; plan one
+  borrow-check fix-up round after the first `cargo build` attempt on VM 149, then a
+  boot+unlock test.
+
+See `patches/README.md` for the apply flow and `PORT-PLAN.md` for the full design.
 
 What the unlock does:
 1. CMP 170HX reports a locked 8 GB (or 10 GB) of its physical 64 GB (or 40 GB) HBM to Linux.
