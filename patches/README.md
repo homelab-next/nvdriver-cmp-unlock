@@ -134,3 +134,51 @@ Shortest path to a conclusive answer and a working unlock:
 
 Diagnostic notes are kept in place so a future run can see the actual
 Booter return path, not just UnlockError.
+
+## 2026-12-05 session: Booter version is NOT the blocker
+
+Pulled `booter_load_prod.bin` + sig from the exact versions
+amoghmunikote/cmpunlocker is tested against, extracted with
+`tools/extract_nvidia_booter.py`:
+
+  - 580.178.04: md5 `f21231a77f3f5ae98d3ca7cecefe7098`
+  - 610.57.04: md5 `f21231a77f3f5ae98d3ca7cecefe7098` (byte-identical to 580)
+  - 615.78.08: md5 `530164810a0c79ee05195ee4f69676bd`
+
+The fork's EMBEDDED `booter_load_prod.bin` is already md5 `f21231a7...`,
+i.e. **byte-identical to the 580.178.04 and 610.57.04 Booter images**.
+610.57.04 is on cmpunlocker's tested-versions list, so we're already
+running one of the "known-good" Booter blobs.
+
+Loaded the 615.78.08 Booter + sig on VM 149, cold-cycled, re-ran the
+unlock loop. `MBOX0 = 0x31` unchanged.
+
+So the Booter version is NOT the blocker. The problem is in the Booter
+invocation context: something about how `nvdriver::execute_booter_load`
+sets up the Booter's input state differs from NVIDIA's
+`kgspExecuteBooterLoad_HAL`, in a way that causes the crafted-signature
+run to halt with MBOX0=0x31 instead of taking the SEC2 debug-write path.
+
+Candidates to investigate next (in rough order of cheapest-to-prove):
+
+  * Diff `execute_booter_load` + its internal `execute_booter` /
+    `execute_hs_falcon` against NVIDIA's `kgspExecuteBooterLoad_HAL`
+    (open-gpu-kernel-modules, `kernel_gsp_falcon_tu102.c`). Look for
+    initial-state setup the Rust port may have reordered or elided:
+    SEC2 engine-reset flags, bootvec/bootloader offsets, DMA
+    direction/attributes, IMEM/DMEM alignment.
+  * Spot-check DMA attributes of `payload_buf`: cmpunlocker refills
+    the EXISTING signature memdesc (whose attributes were set at
+    allocation time via NVIDIA's memdescAllocInternal); our port
+    allocates a new `DmaBuffer` via `dma.allocate` which may have
+    different cache attributes or pinning. Reusing the same memdesc
+    the fork already allocates for the real signature (`bd.sig_dma`)
+    would eliminate this variable.
+  * Try the HOST-side `cmp-bar1-unlock.py` pathway too (writes XVE
+    CYA/CFG at BAR0+0x88000) BEFORE the in-driver unlock -- maybe the
+    full cmpunlocker flow needs BOTH to succeed, not just the in-driver
+    SEC2 part. The host-side already works, so this is a cheap check.
+
+The 2152fb-era 615.78.08 binaries, the extractor, and the per-version
+md5s are kept in `tools/` / this doc so a future run doesn't have to
+re-derive them.
