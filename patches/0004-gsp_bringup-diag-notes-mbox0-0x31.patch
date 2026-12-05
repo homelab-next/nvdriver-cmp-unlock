@@ -1,7 +1,7 @@
 From 6fb2f7ffede9ca05695887e53ff85cfbf6ac9146 Mon Sep 17 00:00:00 2001
 From: "Claude Opus 4.7" <noreply@anthropic.com>
 Date: Sat, 5 Dec 2026 10:20:39 -0600
-Subject: [PATCH 4/4] gsp_bringup: diag notes pinpoint Booter MBOX0=0x31 on
+Subject: [PATCH 4/5] gsp_bringup: diag notes pinpoint Booter MBOX0=0x31 on
  crafted-payload run
 
 Added two debug notes next to NOTE_CMP_UNLOCK_FAIL:

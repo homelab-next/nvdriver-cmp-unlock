@@ -1,0 +1,150 @@
+From c4713d877333bba6b2cd9d8abaa36643394177b0 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 4.7" <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 10:42:49 -0600
+Subject: [PATCH 5/5] gsp_bringup: WPR-meta populate ONCE, loop only refills
+ payload (cmpunlocker shape)
+
+Noticed cmpunlocker's C patch calls kgspPopulateWprMeta_HAL ONCE before
+the 12-PLM loop; the loop only refills the signature memdesc via
+kgspSec2PostblTimingRefillPayload.  Our prior port re-called
+prepare_gsp_boot_for_abi on every pass, which re-populated WPR meta and
+re-wrote it to its DMA backing each time.
+
+Refactored to match: prepare_gsp_boot_for_abi with signature_override
+runs once before the loop (sets WPR meta's sysmem_addr_of_signature to
+payload_buf), the publish-to-DMA happens once, and the loop body only
+restores WPR2, refills the payload buffer with fill_payload(), flushes
+it, and runs execute_booter_load.
+
+Built + ran on VM 149 with the host-side cmp-bar1-unlock hookscript now
+wired (`qm set 149 --hookscript local:snippets/vm149-hook.sh`, confirmed
+BAR1=64G on both cards from the VM's lspci).  MBOX0 = 0x31 unchanged on
+both PLM-0 attempts.
+
+So three independent hypotheses are now falsified:
+
+  - "boot order mismatch between our port and NVIDIA":  WPR-once pattern
+    now mirrors cmpunlocker exactly; no behaviour change;
+  - "Booter version is wrong":  610.57.04 (byte-identical to fork's
+    embedded) and 615.78.08 both produce 0x31;
+  - "needs the host-side XVE / BAR1-resize to precede the in-driver
+    SEC2 unlock":  hookscript wired, BAR1=64G confirmed, 0x31 unchanged.
+
+What still fits the data:
+
+  - the fork's `prepare_hs_falcon_direct` writes the Booter's own
+    image + signature into IMEM, selecting the signature by fuse via
+    `signature_index(fuse_ver)`.  This is where cmpunlocker's exact
+    byte-level setup probably differs: it may rely on
+    s_patchBooterUcodeSignature's DMEM-side write of the signature at a
+    specific offset we don't replicate, or on a different sig_index
+    selection path for CMP 170HX fuse.
+  - 0x31 is NV_ERR_INVALID_OBJECT in NvStatus space, but the actual
+    Booter's MAILBOX0 value is from a private ACR/SEC2 enum we don't
+    have the source for.  Could be a step counter (`HS_ACR_STEP_31`)
+    instead of an error.  A disasm of booter_load_prod.bin (60160
+    bytes, SEC2 RISC-V ucode) would resolve this -- short of that, the
+    0x31 literal is ambiguous.
+  - a possibility worth trying next: INSTEAD of using a separate
+    payload_buf + signature_override, allocate the fork's `bd.sig_dma`
+    at 0xf800 bytes (cmpunlocker changes `_kgspCreateSignatureMemdesc`
+    to allocate `SEC2_POSTBL_TIMING_SIGNATURE_SIZE = 0xf800`, not the
+    stock signatureSize) and refill it in place.  If the Booter's
+    debug-write path reads from a FIXED offset into sig_dma rather than
+    from WPR_META's sysmem_addr_of_signature, our override takes no
+    effect.
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+---
+ src/nvidia/kernel/gsp_bringup.rs | 50 ++++++++++++++++++++------------
+ 1 file changed, 31 insertions(+), 19 deletions(-)
+
+diff --git a/src/nvidia/kernel/gsp_bringup.rs b/src/nvidia/kernel/gsp_bringup.rs
+index b1ca3fc..13c9681 100644
+--- a/src/nvidia/kernel/gsp_bringup.rs
++++ b/src/nvidia/kernel/gsp_bringup.rs
+@@ -8831,11 +8831,37 @@ fn boot_tu102_ga100(
+             let wpr_lo = host.read32(cmp::WPR2_LO_ADDR).unwrap_or(0);
+             let wpr_hi = host.read32(cmp::WPR2_HI_ADDR).unwrap_or(0);
+             let ucode = gsp_booter_ga100::booter_load(debug);
++            let mut rc: Result<(), cmp::UnlockError> = Ok(());
++            // ONCE: re-prepare the WPR meta pointing signature at our payload (0xf800 bytes).
++            // After this, every pass only refills the payload buffer + re-flushes it -- the
++            // WPR meta and its DMA bytes stay constant, matching cmpunlocker's exact flow
++            // (NVIDIA driver does kgspPopulateWprMeta_HAL once, then the loop only refills
++            // the signature memdesc via kgspSec2PostblTimingRefillPayload).
++            if gsp_transport::prepare_gsp_boot_for_abi(
++                fw_bytes, &cfg, gsp_abi(), &mut state.wpr_meta,
++                Some((payload_buf.mapping.address, cmp::PAYLOAD_SIZE as u64)),
++            ).is_err() {
++                note(pci, 0xC8A_B000, 0xDEAD_0001);
++                rc = Err(cmp::UnlockError::BooterFailed(0));
++            }
++            if state.wpr_meta.write_le_bytes(&mut state.wpr_bytes).is_none() {
++                note(pci, 0xC8A_B000, 0xDEAD_0002);
++                rc = Err(cmp::UnlockError::Publish);
++            }
++            unsafe {
++                if dma.write_backing(&wpr_buf.backing, 0, &state.wpr_bytes).is_err() {
++                    note(pci, 0xC8A_B000, 0xDEAD_0003);
++                    rc = Err(cmp::UnlockError::Publish);
++                }
++            }
++            if dma.flush_backing(&wpr_buf.backing).is_err() {
++                note(pci, 0xC8A_B000, 0xDEAD_0004);
++                rc = Err(cmp::UnlockError::Publish);
++            }
+             // Payload scratch on the stack (0xf800 bytes = 62 KiB; kernel stack is 16 KiB on
+             // x86_64 so this needs the heap).  Use a Vec via `alloc::vec::Vec` or a static
+             // mut if alloc is unavailable.  For now, the payload buffer IS the sysmem backing
+             // -- write the bytes we want straight into its DMA pages.
+-            let mut rc: Result<(), cmp::UnlockError> = Ok(());
+             // The DMA backing is zero-initialised by allocate().  We write the per-pass
+             // payload bytes via dma.write_backing + flush.  cmp::fill_payload() can write
+             // into any 0xf800-byte buffer; we do it via a short stack-sized staging page
+@@ -8845,6 +8871,7 @@ fn boot_tu102_ga100(
+             // Small stack-safe approach: 256-byte chunks via a stack-sized scratch.
+             // Each payload is deterministic from (plm.addr, plm.value) + a fixed fill
+             // template; we recompute per pass.
++            if rc.is_err() { /* prepare failed -- skip loop */ } else {
+             'outer: for (i, plm) in cmp::PLM_TABLE.iter().enumerate() {
+                 let mut opened = false;
+                 for _attempt in 0..2 {
+@@ -8870,24 +8897,8 @@ fn boot_tu102_ga100(
+                     if dma.flush_backing(&payload_buf.backing).is_err() {
+                         rc = Err(cmp::UnlockError::Publish); break 'outer;
+                     }
+-                    // Re-prepare WPR meta pointing signature at our payload + flush to DMA.
+-                    if gsp_transport::prepare_gsp_boot_for_abi(
+-                        fw_bytes, &cfg, gsp_abi(), &mut state.wpr_meta,
+-                        Some((payload_buf.mapping.address, cmp::PAYLOAD_SIZE as u64)),
+-                    ).is_err() {
+-                        rc = Err(cmp::UnlockError::BooterFailed(i as u8)); break 'outer;
+-                    }
+-                    if state.wpr_meta.write_le_bytes(&mut state.wpr_bytes).is_none() {
+-                        rc = Err(cmp::UnlockError::Publish); break 'outer;
+-                    }
+-                    unsafe {
+-                        if dma.write_backing(&wpr_buf.backing, 0, &state.wpr_bytes).is_err() {
+-                            rc = Err(cmp::UnlockError::Publish); break 'outer;
+-                        }
+-                    }
+-                    if dma.flush_backing(&wpr_buf.backing).is_err() {
+-                        rc = Err(cmp::UnlockError::Publish); break 'outer;
+-                    }
++                    // WPR meta already set up ONCE above; only the payload sysmem content
++                    // changes per pass (cmpunlocker only refills the signature memdesc).
+                     let br = gsp_falcon_hs::execute_booter_load(&mut host, &ctx, ucode, wpr_buf.mapping.address);
+                     let (br_status, br_mbox0): (u32, u32) = match &br {
+                         Ok(_) => (0x0B00_0000, 0),
+@@ -8905,6 +8916,7 @@ fn boot_tu102_ga100(
+                     rc = Err(cmp::UnlockError::Readback(i as u8)); break;
+                 }
+             }
++            } // end rc.is_err() guard
+             // Restore WPR2 one last time, then the geometry writes.
+             let _ = host.write32(cmp::WPR2_LO_ADDR, wpr_lo);
+             let _ = host.write32(cmp::WPR2_HI_ADDR, wpr_hi);
+-- 
+2.53.0
+
