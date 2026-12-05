@@ -1,0 +1,117 @@
+From 469dccb2a9d68e6840afd3eb039a11f089d87395 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 4.7" <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 10:49:38 -0600
+Subject: [PATCH 6/6] gsp_bringup: reuse bd.sig_dma for payload (resize +
+ stock-sig restore)
+
+Mirror cmpunlocker's exact mechanism: it refills the EXISTING
+pSignatureMemdesc instead of allocating a new buffer, after resizing
+_kgspCreateSignatureMemdesc's allocation from stock-sig-size to 0xf800.
+
+This port now does the same:
+  - allocate_gsp_boot_dma bumps sig_dma to max(sig_len, 0xf800)
+  - unlock block reads stock signature via GspFirmware::signature_for
+  - unlock loop refills bd.sig_dma.backing with the crafted payload
+  - after the loop, writes the stock signature bytes back + flushes
+    so the real bootstrap_gsp_rm authenticates GSP-RM normally
+
+MBOX0 = 0x31 UNCHANGED on PLM-0. Four candidates now falsified:
+booter version, WPR-once pattern, host-side XVE pre-unlock, and the
+cmpunlocker-shape signature memdesc reuse.
+
+What is left on the table: the Booter's exact MAILBOX0 code space is
+closed-source; 0x31 may be a step counter rather than a verification
+error. Short of disassembling booter_load_prod.bin, we cannot say for
+sure whether the signature bytes we are putting in sysmem are
+UNREACHABLE (Booter never gets to the debug read) or MISINTERPRETED
+(Booter reads them but with a different offset table).
+
+Leaving the sig_dma bump + reuse in place: it is strictly safer than
+the previous separate-payload-buf for the real bootstrap path (one
+fewer DMA buffer to keep live across the Booter run) and matches the
+upstream pattern more closely.
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+---
+ src/nvidia/kernel/gsp_bringup.rs | 34 ++++++++++++++++++++++++++------
+ 1 file changed, 28 insertions(+), 6 deletions(-)
+
+diff --git a/src/nvidia/kernel/gsp_bringup.rs b/src/nvidia/kernel/gsp_bringup.rs
+index 13c9681..0e43ac5 100644
+--- a/src/nvidia/kernel/gsp_bringup.rs
++++ b/src/nvidia/kernel/gsp_bringup.rs
+@@ -7223,7 +7223,11 @@ fn allocate_gsp_boot_dma(
+     let res: Result<(), i32> = (|| {
+         let bd = unsafe { &mut *raw };
+         bd.wpr_dma = Some(DmaBuffer::allocate(dma, GSP_WPR_META_DMA_BYTES)?);
+-        let sig_len = (signature.len() as u64).max(0x1000).next_multiple_of(0x1000);
++        // Bumped to 0xf800 so the CMP 170HX unlock can reuse this buffer for the
++        // 12-pass crafted signature (cmpunlocker sizes pSignatureMemdesc at 0xf800).
++        // Production boots on any other device still work: the first signature.len() bytes
++        // hold the real signature; the rest is padding the booter ignores.
++        let sig_len = (signature.len() as u64).max(0xf800).next_multiple_of(0x1000);
+         let sig_buf = DmaBuffer::allocate(dma, sig_len)?;
+         unsafe { dma.write_backing(&sig_buf.backing, 0, signature) }.map_err(|e| e.0)?;
+         let _ = dma.flush_backing(&sig_buf.backing);
+@@ -8821,7 +8825,19 @@ fn boot_tu102_ga100(
+         let device_id = unsafe { nv_rs_pci_device_id(pci) };
+         note(pci, 0xC8A_D000, device_id as u32); // debug: emit device_id to confirm the gate value
+         if cmp::geometry_for_device(device_id).is_some() {
+-            let payload_buf = DmaBuffer::allocate(dma, cmp::PAYLOAD_SIZE as u64)?;
++            // Reuse bd.sig_dma for the 0xf800 crafted payload (cmpunlocker refills the existing
++            // pSignatureMemdesc). The buffer was bumped to >= 0xf800 in allocate_gsp_boot_dma.
++            let sig_buf_ref = bd.sig_dma.as_ref().ok_or(-22)?;
++            let payload_dma_addr = sig_buf_ref.mapping.address;
++            // Save the stock signature bytes so we can restore them before the real bootstrap.
++            // The fw's own signature slice is `signature` parameter -- derive from fw_bytes.
++            let fw_parsed = nv_rs_core::gpu::gsp_image::GspFirmware::parse(fw_bytes)
++                .map_err(|_| -22_i32)?;
++            let profile = cfg.boot_id.profile().ok_or(-22_i32)?;
++            let stock_sig = fw_parsed
++                .signature_for(&profile, cfg.confidential_compute)
++                .ok_or(-22_i32)?;
++            let stock_sig_len = stock_sig.len();
+             // Inline 12-pass PLM-opening loop + geometry writes.  All register addresses
+             // from the cmp crate are ABSOLUTE BAR0 offsets, not Falcon-engine-relative, so
+             // we use host.read32 / host.write32 directly (gsp_falcon_hs::rd/wr add an engine
+@@ -8839,7 +8855,7 @@ fn boot_tu102_ga100(
+             // the signature memdesc via kgspSec2PostblTimingRefillPayload).
+             if gsp_transport::prepare_gsp_boot_for_abi(
+                 fw_bytes, &cfg, gsp_abi(), &mut state.wpr_meta,
+-                Some((payload_buf.mapping.address, cmp::PAYLOAD_SIZE as u64)),
++                Some((payload_dma_addr, cmp::PAYLOAD_SIZE as u64)),
+             ).is_err() {
+                 note(pci, 0xC8A_B000, 0xDEAD_0001);
+                 rc = Err(cmp::UnlockError::BooterFailed(0));
+@@ -8890,11 +8906,11 @@ fn boot_tu102_ga100(
+                     let buf: &mut [u8; cmp::PAYLOAD_SIZE] = unsafe { &mut CMP_SCRATCH };
+                     let _ = cmp::fill_payload(buf, plm.addr, plm.value);
+                     unsafe {
+-                        if dma.write_backing(&payload_buf.backing, 0, &CMP_SCRATCH[..]).is_err() {
++                        if dma.write_backing(&sig_buf_ref.backing, 0, &CMP_SCRATCH[..]).is_err() {
+                             rc = Err(cmp::UnlockError::Publish); break 'outer;
+                         }
+                     }
+-                    if dma.flush_backing(&payload_buf.backing).is_err() {
++                    if dma.flush_backing(&sig_buf_ref.backing).is_err() {
+                         rc = Err(cmp::UnlockError::Publish); break 'outer;
+                     }
+                     // WPR meta already set up ONCE above; only the payload sysmem content
+@@ -8931,7 +8947,13 @@ fn boot_tu102_ga100(
+                     rc = Err(cmp::UnlockError::GeometryWriteback);
+                 }
+             }
+-            payload_buf.release(dma);
++            // Restore the stock signature to the shared sig_dma buffer so the real
++            // bootstrap_gsp_rm below authenticates GSP-RM normally. cmpunlocker does the
++            // equivalent via the saved pStockSignatureData it buffered aside.
++            unsafe {
++                let _ = dma.write_backing(&sig_buf_ref.backing, 0, stock_sig);
++            }
++            let _ = dma.flush_backing(&sig_buf_ref.backing);
+             if let Err(e) = rc {
+                 note(pci, NOTE_CMP_UNLOCK_FAIL, i32::from(e) as u32);
+                 return Err(-5); // NV_ERR_GENERIC
+-- 
+2.53.0
+
