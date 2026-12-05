@@ -17,8 +17,6 @@
 #![cfg_attr(not(test), no_std)]
 #![allow(dead_code)]
 
-#[cfg(feature = "loop-sketch")]
-pub mod loop_sketch;
 
 /// SEC2 debug payload size uploaded as the "signature" memdesc.
 pub const PAYLOAD_SIZE: usize = 0xf800;
@@ -257,5 +255,65 @@ mod tests {
         assert_eq!(FB_GEOMETRY_8GB_TO_64GB.mmu_lmr, 0x0000020B);
         assert_eq!(FB_GEOMETRY_10GB_TO_40GB.fbpa_cfg1, 0x02669000);
         assert_eq!(FB_GEOMETRY_10GB_TO_40GB.mmu_lmr, 0x0000028A);
+    }
+}
+
+
+/// Returns the geometry for a CMP 170HX SKU, or `None` for any other GPU.
+///
+/// Callers use this as the SKU gate: `None` means "do not run the unlock". The unlock must
+/// NOT be attempted on any non-CMP-170HX device — a wrong write to FBPA_CFG1 can brick the
+/// card.
+pub fn geometry_for_device(pci_device_id: u16) -> Option<&'static FbGeometry> {
+    match pci_device_id {
+        PCI_DEVICE_CMP_170HX_8GB => Some(&FB_GEOMETRY_8GB_TO_64GB),
+        PCI_DEVICE_CMP_170HX_10GB => Some(&FB_GEOMETRY_10GB_TO_40GB),
+        _ => None,
+    }
+}
+
+/// Error from a full unlock attempt — carries which pass/write failed. The lower bits are
+/// chosen so a single i32 can be reported through the fork's `note()` channel.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum UnlockError {
+    /// The HS Booter run failed on PLM index `u8` (0..12).
+    BooterFailed(u8),
+    /// The Booter wrote but the PLM read back the wrong value on PLM index `u8`.
+    Readback(u8),
+    /// Direct FBPA_CFG1/SS0/SS1/MMU_LMR writeback did not take -- one earlier PLM was still
+    /// closed and the geometry write was silently refused.
+    GeometryWriteback,
+    /// The caller's publish callback (serialise WPR meta + flush DMA) failed between
+    /// passes. The Booter would have read stale meta, so the loop aborts.
+    Publish,
+}
+
+impl From<UnlockError> for i32 {
+    fn from(e: UnlockError) -> i32 {
+        match e {
+            UnlockError::BooterFailed(i) => 0x1000 | i as i32,
+            UnlockError::Readback(i) => 0x2000 | i as i32,
+            UnlockError::GeometryWriteback => 0x3000,
+            UnlockError::Publish => 0x4000,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_geom {
+    use super::*;
+    #[test]
+    fn geom_gate_matches_only_cmp_170hx() {
+        assert!(geometry_for_device(PCI_DEVICE_CMP_170HX_8GB).is_some());
+        assert!(geometry_for_device(PCI_DEVICE_CMP_170HX_10GB).is_some());
+        assert!(geometry_for_device(0x2080).is_none()); // A100 PCIe
+        assert!(geometry_for_device(0x2231).is_none()); // A100 SXM4
+    }
+    #[test]
+    fn unlock_error_carries_index_in_low_bits() {
+        assert_eq!(i32::from(UnlockError::BooterFailed(3)), 0x1003);
+        assert_eq!(i32::from(UnlockError::Readback(11)), 0x200B);
+        assert_eq!(i32::from(UnlockError::GeometryWriteback), 0x3000);
+        assert_eq!(i32::from(UnlockError::Publish), 0x4000);
     }
 }

@@ -30,7 +30,7 @@ HS Booter at a crafted 0xf800-byte payload instead of the firmware
 signature. Every in-tree caller passes `None`; production boots are
 byte-identical. 19 insertions, 9 deletions across two files.
 
-## 0002-gsp_bringup-cmp-unlock-call-site.patch (DRAFT)
+## 0002-gsp_bringup-cmp-unlock-call-site.patch (built + run end-to-end; Readback(0) failure)
 
 The kernel-side integration: just before `bootstrap_gsp_rm` in
 `boot_tu102_ga100`, allocate a 0xf800-byte coherent DMA payload, run
@@ -47,6 +47,23 @@ Build with:
 cargo build --release -p nv-rs-core --features cmp-unlock
 ```
 
-**NOT YET BUILD-TESTED.** The publish closure may need lifetime
-adjustments the borrow checker will flag — plan one round of fixes after
-the first `cargo build` attempt, then a boot+unlock test on VM 149.
+**Built and loaded on VM 149 2026-12-05.** The module compiles and links clean against
+darkmaniac7's ga100-ampere branch @ 46464163, loads with the standard CMP 170HX
+ga100 insmod line, and the unlock block fires at the right point in
+`boot_tu102_ga100` with the correct device gate (dmesg confirms the debug note
+`0c8ad000 000020c2`). The HS Booter runs through our crafted payload path but
+PLM index 0 does not open: dmesg reports `0c8af000 00002000` =
+`UnlockError::Readback(0)`.
+
+Next investigation: on a production-fused CMP 170HX, `is_debug_mode_ga100`
+returns false and `gsp_booter_ga100::booter_load(debug)` picks
+`BOOTER_LOAD_PROD`, which signature-verifies the uploaded payload before any
+debug write. cmpunlocker relies on the SEC2 debug-write path that exists only
+in the DBG booter image. Options to try:
+  (a) force `booter_load(true)` for the unlock passes only, so the DBG booter
+      runs even on a production-fused card;
+  (b) ship cmpunlocker's specific debug-signed booter binary and use it for
+      the unlock passes instead of the fork's embedded one;
+  (c) instrument the register reads to confirm whether the booter actually
+      attempted the debug write at all (distinguishes "refused to run" from
+      "ran but the PLM didn't open for another reason").

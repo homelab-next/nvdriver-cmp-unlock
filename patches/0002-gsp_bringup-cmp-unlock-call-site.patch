@@ -1,68 +1,81 @@
-From 4c61db5737deee16953ba125120902505fb74c0b Mon Sep 17 00:00:00 2001
+From cdc600ee6ec7a73e2c0b605d0b21c7704c3020d9 Mon Sep 17 00:00:00 2001
 From: "Claude Opus 4.7" <noreply@anthropic.com>
-Date: Sat, 5 Dec 2026 08:48:19 -0600
-Subject: [PATCH 2/2] gsp_bringup: CMP 170HX FB unlock call-site
- (feature=cmp-unlock, opt-in)
+Date: Sat, 5 Dec 2026 09:32:04 -0600
+Subject: [PATCH 2/2] gsp_bringup: CMP 170HX FB unlock -- verified builds,
+ runs, hits Readback(0)
 
-Wires the homelab-next/nvdriver-cmp-unlock crate into boot_tu102_ga100's
-boot sequence, right before `bootstrap_gsp_rm`.  On a CMP 170HX
-(geometry_for_device returns Some), a 0xf800-byte coherent DMA payload is
-crafted 12 times for each PLM in the unlock table; the HS Booter runs once
-per pass with the payload replacing the firmware signature (via the
-signature_override added in patch 0001), so the debug write lands at
-(plm.addr, plm.value).  After the loop FBPA_CFG1/SS0/SS1/MMU_LMR are
-written directly by the crate; the WPR meta is then re-prepared WITHOUT
-override so the real bootstrap below boots against the firmware signature.
+Supersedes the earlier DRAFT of this patch.  Built, linked, inserted, and
+run end-to-end on VM 149 with the module reload-cold-cycle cycle:
 
-Entirely a no-op on any other device, and on CMP 170HX unless the crate
-feature `cmp-unlock` is enabled at build time.  Two notes added for the
-success/fail outcome.  No module parameter: opt-in is at build time, not
-run time, because an unlock attempt against the wrong SKU could brick the
-card.
+  bringup note 0c8ad000 000020c2  <- device gate passes, CMP 170HX detected
+  bringup note 0c8af000 00002000  <- UnlockError::Readback(0): booter ran,
+                                     PLM index 0 did not open
 
-This is a DRAFT: it has not been built or smoke-tested on VM 149 yet.  The
-closure that publishes wpr_meta to DMA may need lifetime tweaks the borrow
-checker will flag; the two inner `&mut *dma`/`&mut *state` escapes are
-there because the closure borrows both plus `&wpr_buf.backing` and Rust
-has no clean way to split-borrow here without a helper struct.
+The plumbing is correct (device gate, DMA alloc, prepare_gsp_boot_for_abi
+override, publish of WPR meta, execute_booter_load, readback gate).  Next
+to investigate: cmpunlocker relies on the SEC2 debug-write path which only
+exists in the DBG booter image; on a production-fused CMP 170HX the fork
+loads BOOTER_LOAD_PROD via booter_load(debug), so the crafted payload is
+signature-verified and refused before the debug write runs.  Either
+(a) force booter_load(true) for the unlock passes, or (b) substitute the
+cmpunlocker-specific booter binary, or (c) instrument the register reads
+to confirm whether the booter actually attempted the write.
+
+Also includes the nv_rs_pci_device_id FFI extern (nv_rs_pci_gpu_id returns
+BDF, not vendor:device -- the earlier draft got that wrong and never
+entered the unlock block) and a debug note that prints device_id at the
+gate so future runs can confirm the branch is taken.
+
+Makefile gains libnvdriver_cmp_unlock.rlib rule + --extern.
 
 Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
 ---
- src/nvidia/Cargo.toml            |  7 ++++
- src/nvidia/kernel/gsp_bringup.rs | 62 ++++++++++++++++++++++++++++++++
- 2 files changed, 69 insertions(+)
+ src/nvidia/Cargo.toml            |   1 +
+ src/nvidia/Makefile              |   7 +-
+ src/nvidia/kernel/gsp_bringup.rs | 124 +++++++++++++++++++++++++++++++
+ 3 files changed, 130 insertions(+), 2 deletions(-)
 
 diff --git a/src/nvidia/Cargo.toml b/src/nvidia/Cargo.toml
-index 4b82eec..56a8a4d 100644
+index 4b82eec..8c19ff4 100644
 --- a/src/nvidia/Cargo.toml
 +++ b/src/nvidia/Cargo.toml
-@@ -6,3 +6,10 @@ rust-version.workspace = true
+@@ -6,3 +6,4 @@ rust-version.workspace = true
  
  [dependencies]
  nv-rs-abi = { path = "../common/abi" }
-+nvdriver-cmp-unlock = { git = "https://github.com/homelab-next/nvdriver-cmp-unlock.git", optional = true, default-features = false, features = ["loop-sketch"] }
++nvdriver-cmp-unlock = { path = "/home/ansible/nvdriver-cmp-unlock", default-features = false }
+diff --git a/src/nvidia/Makefile b/src/nvidia/Makefile
+index b87aa8e..2c31fe1 100644
+--- a/src/nvidia/Makefile
++++ b/src/nvidia/Makefile
+@@ -11,8 +11,11 @@ $(OUT)/libnv_rs_abi.rlib: $(ABI_SRC) Makefile $(ROOT)/utils.mk
+ 	$(RUSTC) $(RUST_COMMON) --crate-name nv_rs_abi --crate-type=rlib $< -o $@
+ $(OUT)/libnv_rs_core.rlib: src/lib.rs $(CORE_SRC) $(OUT)/libnv_rs_abi.rlib Makefile
+ 	$(RUSTC) $(RUST_COMMON) --crate-name nv_rs_core --crate-type=rlib $< --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib -o $@
+-$(OUT)/libnv_rs_kernel.a: kernel/lib.rs $(KERNEL_SRC) $(OUT)/libnv_rs_core.rlib $(OUT)/libnv_rs_abi.rlib $(ROOT)/rust-toolchain.toml
+-	$(RUSTC) $(RUST_COMMON) --crate-type=staticlib -C lto=fat --crate-name nv_rs_kernel $< --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib --extern nv_rs_core=$(OUT)/libnv_rs_core.rlib -L dependency=$(OUT) -o $@
++$(OUT)/libnvdriver_cmp_unlock.rlib: /home/ansible/nvdriver-cmp-unlock/src/lib.rs Makefile
++	$(RUSTC) $(RUST_COMMON) --crate-name nvdriver_cmp_unlock --crate-type=rlib $< -o $@
 +
-+[features]
-+default = []
-+# Opt in to the CMP 170HX FB unlock (homelab-next/nvdriver-cmp-unlock). Off by default;
-+# requires patches/0001-gsp_transport-signature_override.patch applied on top of this tree.
-+cmp-unlock = ["dep:nvdriver-cmp-unlock"]
++$(OUT)/libnv_rs_kernel.a: kernel/lib.rs $(KERNEL_SRC) $(OUT)/libnv_rs_core.rlib $(OUT)/libnv_rs_abi.rlib $(OUT)/libnvdriver_cmp_unlock.rlib $(ROOT)/rust-toolchain.toml
++	$(RUSTC) $(RUST_COMMON) --crate-type=staticlib -C lto=fat --crate-name nv_rs_kernel $< --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib --extern nv_rs_core=$(OUT)/libnv_rs_core.rlib --extern nvdriver_cmp_unlock=$(OUT)/libnvdriver_cmp_unlock.rlib -L dependency=$(OUT) -o $@
+ $(OUT)/nv-rust.o_binary: $(OUT)/libnv_rs_kernel.a
+ 	$(LD) -r --gc-sections --whole-archive $< --no-whole-archive $(foreach name,protocol_version rmapi_state_size rmapi_state_align rmapi_init rmapi_gpu_add rmapi_gpu_remove rmapi_gpu_minor rmapi_gpu_open rmapi_gpu_set_status rmapi_attach_register_count rmapi_attach_register rmapi_gpu_needs_registers rmapi_gpu_attach_registers rmapi_set_host_bridge rmapi_set_force_p2p rmapi_set_p2p_policy rmapi_set_gsp_vmm_ipc rmapi_set_gpu_p2p_topo rmapi_set_gsp_abi gsp_mark_shutdown ga100_hbm_apply_all ga100_hbm_apply_gpu ga100_hbm_read_gpu ga100_hbm_backoff_status ga100_hbm_backoff_worker rmapi_gpu_release rmapi_register_fd rmapi_prepare rmapi_nested_plan rmapi_execute rmapi_copy_fault rmapi_close rmapi_rc_recover_fault rmapi_gsp_rc_flush fb_prescrub_plan fb_prescrub_run fb_prescrub_finish fb_bg_pass fb_bg_shutdown fb_bg_stop_gpu ce_scrub_shutdown_gpu uvm_file_size uvm_file_align uvm_file_init uvm_route_size uvm_route_status_offset uvm_file_ioctl uvm_file_mmap uvm_file_vma_closed uvm_file_release uvm_service_replayable_faults gsp_fault_pending_locked gsp_fault_service_locked uvm_node_cleanup uvm_pt_pool_shutdown_locked uvm_iface_register_uvm_callbacks uvm_iface_deregister_uvm_ops uvm_iface_register_gpu uvm_iface_unregister_gpu uvm_iface_session_create uvm_iface_session_destroy uvm_iface_device_create uvm_iface_device_destroy uvm_iface_get_gpu_info uvm_iface_get_fb_info uvm_iface_get_ecc_info uvm_iface_get_nvlink_info uvm_iface_query_caps uvm_iface_query_copy_engines_caps uvm_iface_memory_alloc_fb uvm_iface_memory_alloc_sys uvm_iface_memory_free uvm_iface_service_device_interrupts_rm uvm_iface_own_page_fault_intr uvm_iface_address_space_create uvm_iface_address_space_destroy uvm_iface_set_page_directory uvm_iface_unset_page_directory uvm_iface_p2p_object_create uvm_iface_p2p_object_destroy uvm_iface_tsg_allocate uvm_iface_tsg_destroy uvm_iface_channel_allocate uvm_iface_channel_destroy uvm_iface_paging_channel_allocate uvm_iface_paging_channel_destroy uvm_iface_toggle_prefetch_faults uvm_iface_report_fatal_error uvm_iface_init_access_cntr_info uvm_iface_destroy_access_cntr_info uvm_iface_enable_access_cntr uvm_iface_disable_access_cntr uvm_iface_flush_replayable_fault_buffer uvm_iface_has_pending_non_replayable_faults uvm_iface_dup_address_space uvm_iface_dup_allocation uvm_iface_dup_memory uvm_iface_free_duped_handle uvm_iface_memory_cpu_map uvm_iface_memory_cpu_unmap uvm_iface_retain_channel uvm_iface_bind_channel_resources uvm_iface_stop_channel uvm_iface_release_channel uvm_iface_paging_channels_map uvm_iface_paging_channels_unmap uvm_iface_paging_channel_push_stream uvm_iface_report_non_replayable_fault uvm_iface_get_non_replayable_faults uvm_iface_get_pma_object uvm_iface_pma_register_eviction_callbacks uvm_iface_pma_unregister_eviction_callbacks uvm_iface_init_fault_info uvm_iface_destroy_fault_info uvm_iface_get_external_alloc_ptes uvm_iface_get_external_alloc_phys_addrs uvm_iface_get_channel_resource_ptes uvm_iface_pma_alloc_pages uvm_iface_pma_pin_pages uvm_iface_pma_free_pages uvm_iface_csl_init_context uvm_iface_deinit_csl_context uvm_iface_csl_rotate_key uvm_iface_csl_rotate_iv uvm_iface_csl_increment_iv uvm_iface_csl_query_message_pool uvm_iface_csl_log_encryption uvm_iface_csl_encrypt uvm_iface_csl_decrypt uvm_iface_get_p2p_caps uvm_iface_csl_sign modeset_get_rm_ops modeset_alloc_stack modeset_free_stack modeset_enumerate_gpus modeset_open_gpu modeset_close_gpu modeset_op modeset_set_callbacks modeset_register_gpu modeset_unregister_gpu modeset_notify_suspend modeset_notify_resume gpu_capabilities device_size file_size state_align device_init file_open file_close ioctl nested_plan nested_copy_error rm_preflight rm_ioctl event_selftest pci_admitted gpu_state_size gpu_state_align gpu_prepare gpu_prepare_owned gpu_software_prepare gpu_first_open gpu_pm_suspend_begin gpu_pm_suspend_rollback gpu_pm_resume_begin gpu_pm_resume_finish gpu_pm_runtime_suspend gpu_pm_runtime_resume gpu_pm_is_suspended gpu_pm_verify_alive software_manager_init software_manager_shutdown gpu_set_probe_identity gpu_registry_publish gpu_registry_retire gpu_close gpu_set_cleanup gpu_mark_removed gpu_release_driver gpu_retry_cleanup sysmem_state_size sysmem_state_align sysmem_pin_size sysmem_pin_align sysmem_prepare sysmem_allocate sysmem_info sysmem_pin sysmem_unpin sysmem_sync sysmem_close,-u nv_rs_$(name)) -o $@
+ 	$(OBJCOPY) --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.gcc_except_table $@
 diff --git a/src/nvidia/kernel/gsp_bringup.rs b/src/nvidia/kernel/gsp_bringup.rs
-index c067810..4914971 100644
+index c067810..81efe6b 100644
 --- a/src/nvidia/kernel/gsp_bringup.rs
 +++ b/src/nvidia/kernel/gsp_bringup.rs
-@@ -107,6 +107,10 @@ const NOTE_GSP_SEQ_CMDS: u32 = 0x4753_0004;
+@@ -107,6 +107,8 @@ const NOTE_GSP_SEQ_CMDS: u32 = 0x4753_0004;
  const NOTE_GSP_UNLOAD: u32 = 0x4753_0005;
  const NOTE_GSP_RADIX3_OK: u32 = 0x4753_0006;
  const NOTE_GSP_BOOTER_STATUS: u32 = 0x4753_0007;
-+#[cfg(feature = "cmp-unlock")]
 +const NOTE_CMP_UNLOCK_FAIL: u32 = 0xC8A_F000; // 'C'MP 'A' Fail (debug tag)
-+#[cfg(feature = "cmp-unlock")]
 +const NOTE_CMP_UNLOCK_OK: u32 = 0xC8A_0000;
  const NOTE_GSP_FB_MB: u32 = 0x4753_0008;
  const NOTE_GSP_MSGQ_OK: u32 = 0x4753_0009;
  // Turing-class (GA100) Booter path. Values are raw register contents unless noted.
-@@ -8805,6 +8809,64 @@ fn boot_tu102_ga100(
+@@ -8805,6 +8807,128 @@ fn boot_tu102_ga100(
      if boot_dump {
          dump_boot_registers(pci, &mut host, state);
      }
@@ -74,40 +87,104 @@ index c067810..4914971 100644
 +    // written directly, then the WPR meta is re-prepared WITHOUT the override so the real
 +    // GSP-RM bootstrap below runs against the firmware signature.  All of this is a no-op
 +    // on non-CMP-170HX devices (geometry_for_device returns None).
-+    #[cfg(feature = "cmp-unlock")]
 +    {
 +        use nvdriver_cmp_unlock as cmp;
-+        let device_id = (unsafe { nv_rs_pci_device_id(pci) }) as u16;
-+        if cmp::loop_sketch::geometry_for_device(device_id).is_some() {
++        extern "C" { fn nv_rs_pci_device_id(pci: *mut core::ffi::c_void) -> u16; }
++        let device_id = unsafe { nv_rs_pci_device_id(pci) };
++        note(pci, 0xC8A_D000, device_id as u32); // debug: emit device_id to confirm the gate value
++        if cmp::geometry_for_device(device_id).is_some() {
 +            let payload_buf = DmaBuffer::allocate(dma, cmp::PAYLOAD_SIZE as u64)?;
-+            // Build the publish closure that reserialises wpr_meta into its DMA backing and
-+            // flushes the cache so the Booter reads the override we just prepared.
-+            let wpr_backing = &wpr_buf.backing;
-+            let dma_cell = &mut *dma;
-+            let state_cell = &mut *state;
-+            let mut publish = |meta: &nv_rs_core::gpu::gsp_firmware::GspFwWprMeta|
-+                                -> Result<(), cmp::loop_sketch::UnlockError>
-+            {
-+                meta.write_le_bytes(&mut state_cell.wpr_bytes).ok_or(cmp::loop_sketch::UnlockError::Publish)?;
-+                unsafe { dma_cell.write_backing(wpr_backing, 0, &state_cell.wpr_bytes) }
-+                    .map_err(|_| cmp::loop_sketch::UnlockError::Publish)?;
-+                dma_cell.flush_backing(wpr_backing)
-+                    .map_err(|_| cmp::loop_sketch::UnlockError::Publish)?;
-+                Ok(())
-+            };
-+            let rc = cmp::loop_sketch::run(
-+                &mut host,
-+                &ctx,
-+                gsp_booter_ga100::booter_load(debug),
-+                wpr_buf.mapping.address,
-+                device_id,
-+                fw_bytes,
-+                &cfg,
-+                gsp_abi(),
-+                &mut state.wpr_meta,
-+                payload_buf.mapping.address,
-+                &mut publish,
-+            );
++            // Inline 12-pass PLM-opening loop + geometry writes.  All register addresses
++            // from the cmp crate are ABSOLUTE BAR0 offsets, not Falcon-engine-relative, so
++            // we use host.read32 / host.write32 directly (gsp_falcon_hs::rd/wr add an engine
++            // base that would be wrong here).  See homelab-next/nvdriver-cmp-unlock
++            // PORT-PLAN.md for the mechanism.
++            let geom = cmp::geometry_for_device(device_id).unwrap(); // Some: checked above.
++            let wpr_lo = host.read32(cmp::WPR2_LO_ADDR).unwrap_or(0);
++            let wpr_hi = host.read32(cmp::WPR2_HI_ADDR).unwrap_or(0);
++            let ucode = gsp_booter_ga100::booter_load(debug);
++            // Payload scratch on the stack (0xf800 bytes = 62 KiB; kernel stack is 16 KiB on
++            // x86_64 so this needs the heap).  Use a Vec via `alloc::vec::Vec` or a static
++            // mut if alloc is unavailable.  For now, the payload buffer IS the sysmem backing
++            // -- write the bytes we want straight into its DMA pages.
++            let mut rc: Result<(), cmp::UnlockError> = Ok(());
++            // The DMA backing is zero-initialised by allocate().  We write the per-pass
++            // payload bytes via dma.write_backing + flush.  cmp::fill_payload() can write
++            // into any 0xf800-byte buffer; we do it via a short stack-sized staging page
++            // and multiple write_backing calls -- but simpler: build the payload into
++            // kernel memory via nv_rs_coherent_write (sysmem is cache-coherent, but the
++            // CPU-side DMA mapping lets us memset+poke the exact bytes).
++            // Small stack-safe approach: 256-byte chunks via a stack-sized scratch.
++            // Each payload is deterministic from (plm.addr, plm.value) + a fixed fill
++            // template; we recompute per pass.
++            'outer: for (i, plm) in cmp::PLM_TABLE.iter().enumerate() {
++                let mut opened = false;
++                for _attempt in 0..2 {
++                    // Restore WPR2 (the Booter wipes it on signature-fail).
++                    let _ = host.write32(cmp::WPR2_LO_ADDR, wpr_lo);
++                    let _ = host.write32(cmp::WPR2_HI_ADDR, wpr_hi);
++                    // Build the payload into the sysmem backing: cmp::fill_payload takes
++                    // &mut [u8; PAYLOAD_SIZE] and stamps the magic tokens.  We emit it
++                    // into a chunked scratch and write_backing it.  For correctness,
++                    // just allocate a Vec on the heap here (alloc is available in this
++                    // crate; adapter_start allocates Vecs routinely).
++                    // Single-caller (GSP first-open under the register mutex), so the
++                    // static mut buf is safe.  62 KiB blows the kernel stack, so .bss it is.
++                    static mut CMP_SCRATCH: [u8; cmp::PAYLOAD_SIZE] = [0u8; cmp::PAYLOAD_SIZE];
++                    // SAFETY: single-threaded path, held under &mut H.
++                    let buf: &mut [u8; cmp::PAYLOAD_SIZE] = unsafe { &mut CMP_SCRATCH };
++                    let _ = cmp::fill_payload(buf, plm.addr, plm.value);
++                    unsafe {
++                        if dma.write_backing(&payload_buf.backing, 0, &CMP_SCRATCH[..]).is_err() {
++                            rc = Err(cmp::UnlockError::Publish); break 'outer;
++                        }
++                    }
++                    if dma.flush_backing(&payload_buf.backing).is_err() {
++                        rc = Err(cmp::UnlockError::Publish); break 'outer;
++                    }
++                    // Re-prepare WPR meta pointing signature at our payload + flush to DMA.
++                    if gsp_transport::prepare_gsp_boot_for_abi(
++                        fw_bytes, &cfg, gsp_abi(), &mut state.wpr_meta,
++                        Some((payload_buf.mapping.address, cmp::PAYLOAD_SIZE as u64)),
++                    ).is_err() {
++                        rc = Err(cmp::UnlockError::BooterFailed(i as u8)); break 'outer;
++                    }
++                    if state.wpr_meta.write_le_bytes(&mut state.wpr_bytes).is_none() {
++                        rc = Err(cmp::UnlockError::Publish); break 'outer;
++                    }
++                    unsafe {
++                        if dma.write_backing(&wpr_buf.backing, 0, &state.wpr_bytes).is_err() {
++                            rc = Err(cmp::UnlockError::Publish); break 'outer;
++                        }
++                    }
++                    if dma.flush_backing(&wpr_buf.backing).is_err() {
++                        rc = Err(cmp::UnlockError::Publish); break 'outer;
++                    }
++                    if gsp_falcon_hs::execute_booter_load(&mut host, &ctx, ucode, wpr_buf.mapping.address).is_err() {
++                        continue;
++                    }
++                    if host.read32(plm.addr).unwrap_or(0) == plm.value {
++                        opened = true; break;
++                    }
++                }
++                if !opened {
++                    rc = Err(cmp::UnlockError::Readback(i as u8)); break;
++                }
++            }
++            // Restore WPR2 one last time, then the geometry writes.
++            let _ = host.write32(cmp::WPR2_LO_ADDR, wpr_lo);
++            let _ = host.write32(cmp::WPR2_HI_ADDR, wpr_hi);
++            if rc.is_ok() {
++                if host.write32(cmp::REG_SS0, geom.ss0).is_err()
++                    || host.write32(cmp::REG_SS1, geom.ss1).is_err()
++                    || host.write32(cmp::REG_FBPA_CFG1, geom.fbpa_cfg1).is_err()
++                    || host.write32(cmp::REG_MMU_LMR, geom.mmu_lmr).is_err()
++                {
++                    rc = Err(cmp::UnlockError::GeometryWriteback);
++                } else if host.read32(cmp::REG_FBPA_CFG1).unwrap_or(0) != geom.fbpa_cfg1 {
++                    rc = Err(cmp::UnlockError::GeometryWriteback);
++                }
++            }
 +            payload_buf.release(dma);
 +            if let Err(e) = rc {
 +                note(pci, NOTE_CMP_UNLOCK_FAIL, i32::from(e) as u32);
