@@ -1,0 +1,66 @@
+From 928cb91c930e464fbff52fc99fe0312f7bedb082 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 4.7" <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 09:38:38 -0600
+Subject: [PATCH 3/3] gsp_bringup: approach (a) tried -- DBG booter alone does
+ not open PLM 0
+
+Changed the unlock block's `booter_load(debug)` to `booter_load(true)` so
+the DBG booter (BOOTER_LOAD_DBG) runs even on a production-fused card.
+Built + loaded + ran end-to-end on VM 149 with a cold PCIe cycle.  Result:
+identical to the earlier run.
+
+  bringup note 0c8ad000 000020c2  device gate still passes
+  bringup note 0c8af000 00002000  UnlockError::Readback(0) unchanged
+
+No NOTE_GSP_BOOTER_STATUS error -- the booter run returns 0 from
+execute_booter_load.  Yet the PLM at PLM_TABLE[0].addr does not hold
+PLM_TABLE[0].value after the run.  That rules out "production booter
+rejected our payload before reaching the debug write"; the booter accepts
+the boot but does not execute the SEC2 debug write we intended.
+
+Candidates to investigate next (not attempted in this session):
+
+  * The 0xf800 crafted payload layout from fill_payload is a faithful
+    port of amoghmunikote/cmpunlocker's SEC2 debug payload shape, but
+    the data was ported manually from `common/constants.yaml`; a byte-
+    level diff against cmpunlocker's own payload emission would confirm
+    the stamp positions and the magic placements.
+  * BOOTER_LOAD_DBG in this fork may not be the specific "debug-signed
+    booter with the SEC2 debug-write path" that cmpunlocker expects.
+    cmpunlocker ships its own debug booter blob; swapping that in for
+    the unlock passes would isolate this variable.
+  * We may be reading the wrong register as the "did the PLM open"
+    check.  PLM_TABLE[0].addr is the register whose PLM is opened by
+    the first pass.  Instrument a raw host.read32 of the Booter's
+    status mailboxes (MBOX0/1) right after each pass to confirm the
+    booter actually ran the debug op versus silently no-oping.
+
+Keep the DBG-booter line for now -- it costs nothing on a prod-fused card
+that would have taken the DBG path with the override anyway, and when a
+future change makes the unlock actually work this is almost certainly
+the correct choice.
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+---
+ src/nvidia/kernel/gsp_bringup.rs | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/nvidia/kernel/gsp_bringup.rs b/src/nvidia/kernel/gsp_bringup.rs
+index 81efe6b..41e5237 100644
+--- a/src/nvidia/kernel/gsp_bringup.rs
++++ b/src/nvidia/kernel/gsp_bringup.rs
+@@ -8830,7 +8830,10 @@ fn boot_tu102_ga100(
+             let geom = cmp::geometry_for_device(device_id).unwrap(); // Some: checked above.
+             let wpr_lo = host.read32(cmp::WPR2_LO_ADDR).unwrap_or(0);
+             let wpr_hi = host.read32(cmp::WPR2_HI_ADDR).unwrap_or(0);
+-            let ucode = gsp_booter_ga100::booter_load(debug);
++            // Force DBG booter for the unlock passes: cmpunlocker's SEC2 debug-write path
++            // only exists in BOOTER_LOAD_DBG. The real bootstrap_gsp_rm below still uses the
++            // normal booter_load(debug) for the prod boot.
++            let ucode = gsp_booter_ga100::booter_load(true);
+             // Payload scratch on the stack (0xf800 bytes = 62 KiB; kernel stack is 16 KiB on
+             // x86_64 so this needs the heap).  Use a Vec via `alloc::vec::Vec` or a static
+             // mut if alloc is unavailable.  For now, the payload buffer IS the sysmem backing
+-- 
+2.53.0
+

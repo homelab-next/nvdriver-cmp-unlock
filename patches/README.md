@@ -67,3 +67,31 @@ in the DBG booter image. Options to try:
   (c) instrument the register reads to confirm whether the booter actually
       attempted the debug write at all (distinguishes "refused to run" from
       "ran but the PLM didn't open for another reason").
+
+## 0003-gsp_bringup-try-dbg-booter.patch
+
+Attempt at option (a) from the 0002 commit message: force `booter_load(true)`
+for the unlock passes, so the DBG booter runs even on a production-fused
+card. Built, loaded, cold-cycled on VM 149; result identical:
+
+```
+bringup note 0c8ad000 000020c2  device gate still passes
+bringup note 0c8af000 00002000  UnlockError::Readback(0) unchanged
+```
+
+No `NOTE_GSP_BOOTER_STATUS` error — the booter run returns 0 from
+`execute_booter_load`.  Yet the PLM at `PLM_TABLE[0].addr` does not hold
+`PLM_TABLE[0].value` after the run.  Rules out *"the prod booter refused
+our payload before reaching the debug write"*; the booter accepts the boot
+but does not execute the SEC2 debug write we intended.
+
+Kept in the series because this is almost certainly the correct knob
+setting once we also fix the actual blocker.  Candidates to try next:
+
+- byte-diff `fill_payload()` output against amoghmunikote/cmpunlocker's
+  own payload emission — some stamp position may be off;
+- try cmpunlocker's own debug-signed booter blob in place of this fork's
+  `BOOTER_LOAD_DBG` (shipped as a separate patch that ADDS the blob and
+  swaps the per-pass `ucode` reference);
+- instrument raw `host.read32(MBOX0/MBOX1)` after each pass to tell
+  *"booter ran the debug op"* from *"booter silently no-oped"*.
