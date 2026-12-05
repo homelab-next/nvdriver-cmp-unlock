@@ -182,3 +182,42 @@ Candidates to investigate next (in rough order of cheapest-to-prove):
 The 2152fb-era 615.78.08 binaries, the extractor, and the per-version
 md5s are kept in `tools/` / this doc so a future run doesn't have to
 re-derive them.
+
+## 2026-12-05 session, attempt 2: cmpunlocker proper vs modern kernel
+
+Tried to validate the cmpunlocker mechanism itself by running the C
+driver patches against NVIDIA's real kernel modules on VM 149.
+
+- Downloaded NVIDIA/open-gpu-kernel-modules at both 610.57.04 and
+  615.78.08 (cmpunlocker's tested versions). Applied the `nv_stdarg.h`
+  linux-compat tweak. Kernel is 6.12.118.
+- Both versions fail to build against 6.12.118: `drm_gem_object_put_unlocked`
+  removed, `use_dma_iommu`/`get_dma_ops` moved, `HV_ISOLATION_TYPE_SNP`
+  gone, pci_resize_resource signature changed. cmpunlocker was last
+  tested against kernels ~6.6 / Linux circa mid-2025.
+- So we cannot run cmpunlocker proper on this kernel to empirically
+  confirm whether the SEC2 debug-write exploit still works.
+
+What this means for our port:
+
+- The in-driver port (patches 0001-0006) is NOT blocked by the kernel
+  version -- `nvdriver` itself builds cleanly on 6.12. Only cmpunlocker's
+  own C modifications to NVIDIA's 610/615.x kernel source fail.
+- We still don't know WHY the Booter halts with MBOX0=0x31 on the exact
+  crafted payload. Options:
+    1. Build a stock-kernel VM (6.6 or earlier), run cmpunlocker proper,
+       confirm the exploit works -- if yes, the issue is only in our
+       nvdriver integration; if no, the Booter has been patched and
+       cmpunlocker is broken for everyone on newer firmware.
+    2. Disassemble booter_load_prod.bin (60160 bytes SEC2 RISC-V ucode,
+       extracted copy at tools/extract_nvidia_booter.py's output) and
+       find where the Booter returns 0x31 vs where it reads the
+       0xc0deca7e magic.
+    3. Search the cmpunlocker issue tracker / reports for anyone else
+       seeing MBOX0=0x31 on recent GSP-RM firmware (`/lib/firmware/nvidia/
+       580.178.04/` or 615.x) and whether they got past it.
+
+Short of one of those, the port is at a hard stop on what's
+in-session-tractable. Leaving all 6 patches in place: they are the
+correct scaffold whenever the Booter's actual trigger conditions are
+re-learned.
