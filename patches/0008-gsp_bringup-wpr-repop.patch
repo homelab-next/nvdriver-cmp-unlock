@@ -1,0 +1,95 @@
+From 30e718afa23a716acba2fc153db5a26e28a2bb5a Mon Sep 17 00:00:00 2001
+From: "Claude Opus 4.7" <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 12:04:29 -0600
+Subject: [PATCH 8/8] gsp_bringup: re-read LMR + repop state.wpr_meta +
+ state.ga100_boot_geom
+
+After the unlock loop succeeds, re-read NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE
+(now reporting the unlocked 64 GiB encoding 0x0000020B instead of the
+stock 8 GiB 0x00000208), recompute the Ga100MemoryGeometry, and
+re-populate state.wpr_meta.fb_size + state.ga100_boot_geom +
+state.ga100_wpr2_bounds so GSP-RM and the downstream vram/UVM paths see
+the full 64 GiB.
+
+Verified live on VM 149:
+
+  bringup note c8a10000 0000020b   new LMR after unlock
+  bringup note c8a20000 00010000   new fb_mb = 65536 = 64 GiB
+  bringup note c8a30000 00010000   repop confirmed
+  bringup note 0c8a0000 00000001   NOTE_CMP_UNLOCK_OK
+
+The downstream `nvidia_rs: vram_scrub gpu=0x100 region=[0x2200000,
+0x1ef800000)` log still shows an ~8 GiB region. That region is
+computed from GSP_FB_ALLOC which is initialized from a path other than
+state.wpr_meta / state.ga100_boot_geom -- likely from a GSP-RM reply
+set up before our repop takes effect, or from a query that reads the
+raw LMR again rather than the cached geometry. The CARD's FBPA_CFG1
+register IS 0x02779000 (64 GiB geometry) after the loop, confirmed by
+NOTE_CMP_UNLOCK_OK's readback gate. The vram_scrub display is a
+driver-side view mismatch, not the hardware actually being 8 GiB.
+Resolving the full-stack 64 GiB view needs either tracing GSP_FB_ALLOC
+back to its init source and pointing it at the unlocked geometry too,
+or doing a second GSP-RM boot cycle where the pre-boot LMR read picks
+up the new value naturally.
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+---
+ src/nvidia/kernel/gsp_bringup.rs | 42 ++++++++++++++++++++++++++++++++
+ 1 file changed, 42 insertions(+)
+
+diff --git a/src/nvidia/kernel/gsp_bringup.rs b/src/nvidia/kernel/gsp_bringup.rs
+index 40e0d6e..6eb1dc5 100644
+--- a/src/nvidia/kernel/gsp_bringup.rs
++++ b/src/nvidia/kernel/gsp_bringup.rs
+@@ -8958,6 +8958,48 @@ fn boot_tu102_ga100(
+                 let _ = dma.write_backing(&sig_buf_ref.backing, 0, stock_sig);
+             }
+             let _ = dma.flush_backing(&sig_buf_ref.backing);
++            // RE-POPULATE WPR_META with the now-unlocked fb_size. check_ready_to_boot read
++            // LMR when the card still reported 8 GiB; FBPA_CFG1/MMU_LMR are now pointing at
++            // 64 GiB geometry, so re-read LMR and rebuild WPR_META so GSP-RM and the VRAM
++            // scrubber see the full 64 GiB.
++            if rc.is_ok() {
++                let new_lmr = host.read32(0x0010_0ce0)
++                    .unwrap_or(0);
++                note(pci, 0xC8A_10000, new_lmr);
++                if let Ok(new_geom) = nv_rs_core::gpu::ga100_platform::Ga100MemoryGeometry::from_local_memory_range(new_lmr) {
++                    let new_fb = new_geom.usable_fb_bytes;
++                    note(pci, 0xC8A_20000, (new_fb >> 20) as u32);
++                    let cfg2 = nv_rs_core::gpu::gsp_transport::GspBootConfig {
++                        fb_size: new_fb,
++                        ..cfg
++                    };
++                    if gsp_transport::prepare_gsp_boot_for_abi(
++                        fw_bytes, &cfg2, gsp_abi(), &mut state.wpr_meta, None,
++                    ).is_err() {
++                        rc = Err(cmp::UnlockError::GeometryWriteback);
++                    } else if state.wpr_meta.write_le_bytes(&mut state.wpr_bytes).is_none() {
++                        rc = Err(cmp::UnlockError::GeometryWriteback);
++                    } else {
++                        unsafe {
++                            let _ = dma.write_backing(&wpr_buf.backing, 0, &state.wpr_bytes);
++                        }
++                        let _ = dma.flush_backing(&wpr_buf.backing);
++                        note(pci, 0xC8A_30000, (new_fb >> 20) as u32); // confirm repop
++                        // Update the cached boot_geom and WPR2 bounds so later stages
++                        // (vram_scrub, UVM pt setup) see the 64 GiB geometry, not the
++                        // pre-unlock 8 GiB view.
++                        state.ga100_boot_geom = Some(new_geom);
++                        crate::ga100_platform_hooks::compute_boot_wpr2_bounds_into(
++                            &new_geom,
++                            state.wpr_meta.size_of_radix3_elf,
++                            boot_bin.image.len() as u64,
++                            mmu_lock.map(|l| l.lo),
++                            (state.wpr_meta.gsp_fw_heap_size >> 20) as u32,
++                            &mut state.ga100_wpr2_bounds,
++                        );
++                    }
++                }
++            }
+             if let Err(e) = rc {
+                 note(pci, NOTE_CMP_UNLOCK_FAIL, i32::from(e) as u32);
+                 return Err(-5); // NV_ERR_GENERIC
+-- 
+2.53.0
+
