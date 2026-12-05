@@ -269,11 +269,22 @@ The operator is only woken here, after rungs 1–4 are exhausted.
   must run every VM boot.
 - **NVIDIA 570 does not support CMP 170HX.** `RmInitAdapter failed
   0x61:0x56:1770`. Build modules from NVIDIA 580 or newer `kernel-open`.
-- **Card serial 1322421043239** (BDF `0000:02:00.0` in VM 149, `0000:81:00.0`
-  on pm204 host) is a known-suspect card at the Falcon-reset / VFIO-handoff
-  layer. See LL-650. Expect its boots to need the recovery ladder; if rungs
-  1–4 are consistently exhausted, physical inspection on pm204 is the correct
-  next step and the ntfy is the correct way to surface it.
+- **Card serial 1322421043239** (BDF `0000:01:00.0` on pm204 host, note: BDF
+  mapping clarified 2026-12-05 — was mis-recorded earlier) is a known-marginal
+  card whose PCIe signal integrity on its current slot cannot tolerate NVIDIA
+  GSP offload's DMA mailbox churn during the first `cuInit()` burst. Fix landed
+  live on pm204 same day: `/etc/modprobe.d/nvd-nogsp.conf` with
+  `options nvidia NVreg_EnableGpuFirmware=0`. HNX-patched driver's SEC2 Booter
+  unlock still runs inline (GSP-independent) → card keeps full 64 GiB VRAM.
+  See LL-650 (updated corrective_action) and LL-651 (new entry) in
+  homelab-infra/dev/lessons.yml.
+
+  If this card is used on another host or slot and starts falling off during
+  CUDA init with `RmInitAdapter failed 0x22:0x56:*` (no Xid, no AER): install
+  the modprobe conf above on that host. If the card has already fallen off
+  (lspci shows `type 7f`, BAR0 reads 0xFFFFFFFF), remove+rescan WILL NOT
+  recover it; only a BMC cold cycle (hard-off → on) brings it back onto the
+  PCIe bus.
 
 ## Reference material
 
