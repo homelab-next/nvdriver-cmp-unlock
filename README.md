@@ -11,6 +11,10 @@ LMR=0x020B → `NOTE_CMP_UNLOCK_OK` fires → NVIDIA 580 proprietary attaches th
 reports 65536 MiB to `nvidia-smi` and to CUDA. llama.cpp qwen2.5-7b Q4_K_M runs at 3849 tok/s
 pp8192 / 126 tok/s tg1024 for 60 s sustained at 250 W, zero Xids.
 
+**→ To USE this (unlock + NVIDIA 580 handoff on an inference VM, including the 5-rung recovery
+ladder for partial failure): [`RUNBOOK.md`](./RUNBOOK.md).** This is the source of truth for the
+procedure; the homelab-infra register carries a stub at RB-092 that points here.
+
 **Role in the fleet architecture: UNLOCK BOOTSTRAP ONLY.** This fork is not the runtime
 driver — it has no CUDA. The fleet-wide runtime driver on CMP 170HX is **NVIDIA 580
 proprietary** (minimum version; 570 does not support CMP SKUs, confirmed on VM 149 same day with
