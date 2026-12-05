@@ -73,6 +73,8 @@ pub enum UnlockError {
     /// The direct geometry writes did not take. Probably one of the earlier PLMs was not actually
     /// opened (a false success).
     GeometryWriteback,
+    /// The caller's publish callback (serialize wpr_meta + flush DMA) failed.
+    Publish,
 }
 
 impl From<UnlockError> for i32 {
@@ -81,6 +83,7 @@ impl From<UnlockError> for i32 {
             UnlockError::BooterFailed(i) => 0x1000 | i as i32,
             UnlockError::Readback(i) => 0x2000 | i as i32,
             UnlockError::GeometryWriteback => 0x3000,
+            UnlockError::Publish => 0x4000,
         }
     }
 }
@@ -110,7 +113,7 @@ pub fn geometry_for_device(pci_device_id: u16) -> Option<&'static crate::FbGeome
 ///   3. if neither attempt opened the PLM: fail with `BooterFailed(i)` or `Readback(i)`
 /// After every PLM is open, write SS0, SS1, FBPA_CFG1, MMU_LMR directly and read them back. A
 /// write-back mismatch on any of them is `GeometryWriteback`.
-pub fn run<H: SequencerHost>(
+pub fn run<H, F>(
     h: &mut H,
     ctx: &Tu102Context,
     ucode: &BooterUcode,
@@ -122,7 +125,14 @@ pub fn run<H: SequencerHost>(
     abi: nv_rs_core::gpu::gsp_transport::GspAbiVersion,
     wpr_meta_out: &mut nv_rs_core::gpu::gsp_firmware::GspFwWprMeta,
     payload_dma: u64,
-) -> Result<(), UnlockError> {
+    // called after every re-prep to serialize wpr_meta into its DMA backing + flush, so the
+    // Booter reads the current signature override. Returning Err aborts the unlock.
+    publish_wpr_meta: &mut F,
+) -> Result<(), UnlockError>
+where
+    H: SequencerHost,
+    F: FnMut(&nv_rs_core::gpu::gsp_firmware::GspFwWprMeta) -> Result<(), UnlockError>,
+{
     let geom = match geometry_for_device(pci_device_id) {
         Some(g) => g,
         None => return Ok(()), // not a CMP 170HX; nothing to do (upstream unaffected)
@@ -154,6 +164,8 @@ pub fn run<H: SequencerHost>(
             {
                 return Err(UnlockError::BooterFailed(i as u8));
             }
+            // Write the updated wpr_meta back to its DMA backing before the Booter reads it.
+            publish_wpr_meta(wpr_meta_out)?;
             if nv_rs_core::gpu::gsp_falcon_hs::execute_booter_load(h, ctx, ucode, wpr_meta_pa)
                 .is_err()
             {

@@ -1,0 +1,132 @@
+From 4c61db5737deee16953ba125120902505fb74c0b Mon Sep 17 00:00:00 2001
+From: "Claude Opus 4.7" <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 08:48:19 -0600
+Subject: [PATCH 2/2] gsp_bringup: CMP 170HX FB unlock call-site
+ (feature=cmp-unlock, opt-in)
+
+Wires the homelab-next/nvdriver-cmp-unlock crate into boot_tu102_ga100's
+boot sequence, right before `bootstrap_gsp_rm`.  On a CMP 170HX
+(geometry_for_device returns Some), a 0xf800-byte coherent DMA payload is
+crafted 12 times for each PLM in the unlock table; the HS Booter runs once
+per pass with the payload replacing the firmware signature (via the
+signature_override added in patch 0001), so the debug write lands at
+(plm.addr, plm.value).  After the loop FBPA_CFG1/SS0/SS1/MMU_LMR are
+written directly by the crate; the WPR meta is then re-prepared WITHOUT
+override so the real bootstrap below boots against the firmware signature.
+
+Entirely a no-op on any other device, and on CMP 170HX unless the crate
+feature `cmp-unlock` is enabled at build time.  Two notes added for the
+success/fail outcome.  No module parameter: opt-in is at build time, not
+run time, because an unlock attempt against the wrong SKU could brick the
+card.
+
+This is a DRAFT: it has not been built or smoke-tested on VM 149 yet.  The
+closure that publishes wpr_meta to DMA may need lifetime tweaks the borrow
+checker will flag; the two inner `&mut *dma`/`&mut *state` escapes are
+there because the closure borrows both plus `&wpr_buf.backing` and Rust
+has no clean way to split-borrow here without a helper struct.
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+---
+ src/nvidia/Cargo.toml            |  7 ++++
+ src/nvidia/kernel/gsp_bringup.rs | 62 ++++++++++++++++++++++++++++++++
+ 2 files changed, 69 insertions(+)
+
+diff --git a/src/nvidia/Cargo.toml b/src/nvidia/Cargo.toml
+index 4b82eec..56a8a4d 100644
+--- a/src/nvidia/Cargo.toml
++++ b/src/nvidia/Cargo.toml
+@@ -6,3 +6,10 @@ rust-version.workspace = true
+ 
+ [dependencies]
+ nv-rs-abi = { path = "../common/abi" }
++nvdriver-cmp-unlock = { git = "https://github.com/homelab-next/nvdriver-cmp-unlock.git", optional = true, default-features = false, features = ["loop-sketch"] }
++
++[features]
++default = []
++# Opt in to the CMP 170HX FB unlock (homelab-next/nvdriver-cmp-unlock). Off by default;
++# requires patches/0001-gsp_transport-signature_override.patch applied on top of this tree.
++cmp-unlock = ["dep:nvdriver-cmp-unlock"]
+diff --git a/src/nvidia/kernel/gsp_bringup.rs b/src/nvidia/kernel/gsp_bringup.rs
+index c067810..4914971 100644
+--- a/src/nvidia/kernel/gsp_bringup.rs
++++ b/src/nvidia/kernel/gsp_bringup.rs
+@@ -107,6 +107,10 @@ const NOTE_GSP_SEQ_CMDS: u32 = 0x4753_0004;
+ const NOTE_GSP_UNLOAD: u32 = 0x4753_0005;
+ const NOTE_GSP_RADIX3_OK: u32 = 0x4753_0006;
+ const NOTE_GSP_BOOTER_STATUS: u32 = 0x4753_0007;
++#[cfg(feature = "cmp-unlock")]
++const NOTE_CMP_UNLOCK_FAIL: u32 = 0xC8A_F000; // 'C'MP 'A' Fail (debug tag)
++#[cfg(feature = "cmp-unlock")]
++const NOTE_CMP_UNLOCK_OK: u32 = 0xC8A_0000;
+ const NOTE_GSP_FB_MB: u32 = 0x4753_0008;
+ const NOTE_GSP_MSGQ_OK: u32 = 0x4753_0009;
+ // Turing-class (GA100) Booter path. Values are raw register contents unless noted.
+@@ -8805,6 +8809,64 @@ fn boot_tu102_ga100(
+     if boot_dump {
+         dump_boot_registers(pci, &mut host, state);
+     }
++    // CMP 170HX FB unlock, feature-gated (opt-in, off by default).  See
++    // https://github.com/homelab-next/nvdriver-cmp-unlock.  A 0xf800-byte coherent DMA
++    // payload is crafted 12 times (one per PLM in the unlock table), and each pass runs
++    // the HS Booter with the payload in place of the firmware signature so its debug write
++    // lands at `(plm.addr, plm.value)`.  After the loop, FBPA_CFG1/SS0/SS1/MMU_LMR are
++    // written directly, then the WPR meta is re-prepared WITHOUT the override so the real
++    // GSP-RM bootstrap below runs against the firmware signature.  All of this is a no-op
++    // on non-CMP-170HX devices (geometry_for_device returns None).
++    #[cfg(feature = "cmp-unlock")]
++    {
++        use nvdriver_cmp_unlock as cmp;
++        let device_id = (unsafe { nv_rs_pci_device_id(pci) }) as u16;
++        if cmp::loop_sketch::geometry_for_device(device_id).is_some() {
++            let payload_buf = DmaBuffer::allocate(dma, cmp::PAYLOAD_SIZE as u64)?;
++            // Build the publish closure that reserialises wpr_meta into its DMA backing and
++            // flushes the cache so the Booter reads the override we just prepared.
++            let wpr_backing = &wpr_buf.backing;
++            let dma_cell = &mut *dma;
++            let state_cell = &mut *state;
++            let mut publish = |meta: &nv_rs_core::gpu::gsp_firmware::GspFwWprMeta|
++                                -> Result<(), cmp::loop_sketch::UnlockError>
++            {
++                meta.write_le_bytes(&mut state_cell.wpr_bytes).ok_or(cmp::loop_sketch::UnlockError::Publish)?;
++                unsafe { dma_cell.write_backing(wpr_backing, 0, &state_cell.wpr_bytes) }
++                    .map_err(|_| cmp::loop_sketch::UnlockError::Publish)?;
++                dma_cell.flush_backing(wpr_backing)
++                    .map_err(|_| cmp::loop_sketch::UnlockError::Publish)?;
++                Ok(())
++            };
++            let rc = cmp::loop_sketch::run(
++                &mut host,
++                &ctx,
++                gsp_booter_ga100::booter_load(debug),
++                wpr_buf.mapping.address,
++                device_id,
++                fw_bytes,
++                &cfg,
++                gsp_abi(),
++                &mut state.wpr_meta,
++                payload_buf.mapping.address,
++                &mut publish,
++            );
++            payload_buf.release(dma);
++            if let Err(e) = rc {
++                note(pci, NOTE_CMP_UNLOCK_FAIL, i32::from(e) as u32);
++                return Err(-5); // NV_ERR_GENERIC
++            }
++            // Re-prepare the WPR meta WITHOUT override so the real bootstrap runs against
++            // the firmware signature, then publish it to DMA once more.
++            gsp_transport::prepare_gsp_boot_for_abi(fw_bytes, &cfg, gsp_abi(), &mut state.wpr_meta, None)
++                .map_err(status_errno)?;
++            state.wpr_meta.write_le_bytes(&mut state.wpr_bytes).ok_or(-22)?;
++            unsafe { dma.write_backing(&wpr_buf.backing, 0, &state.wpr_bytes) }.map_err(|e| e.0)?;
++            dma.flush_backing(&wpr_buf.backing).map_err(|e| e.0)?;
++            note(pci, NOTE_CMP_UNLOCK_OK, 1);
++        }
++    }
++
+     let booted = gsp_falcon_hs::bootstrap_gsp_rm(
+         &mut host,
+         &ctx,
+-- 
+2.53.0
+
