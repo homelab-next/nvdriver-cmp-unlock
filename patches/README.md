@@ -95,3 +95,42 @@ setting once we also fix the actual blocker.  Candidates to try next:
   swaps the per-pass `ucode` reference);
 - instrument raw `host.read32(MBOX0/MBOX1)` after each pass to tell
   *"booter ran the debug op"* from *"booter silently no-oped"*.
+
+## 0004-gsp_bringup-diag-notes-mbox0-0x31.patch
+
+Added SEC2 Booter status + MBOX0 debug notes to pinpoint why Readback(0)
+persists.  Finding:
+
+```
+bringup note 0c8ad000 000020c2  device gate passes (CMP 170HX 8GB)
+bringup note 0c8ab000 0000ffff  BooterError::Failed (NV_ERR_GENERIC)
+bringup note 0c8ae000 00000031  MBOX0 = 0x31 on both attempts
+bringup note 0c8af000 00002000  UnlockError::Readback(0)
+```
+
+MBOX0 = 0x31 is the HS Booter's signature-verification-failure class.
+The Booter DOES run (it halts with a non-zero MBOX0, which is
+`Err(BooterError::Failed(HsOutcome))` territory), but halts before -- or
+without executing -- the SEC2 debug-write path.
+
+The fork embeds NVIDIA's 580.178.04 booter_load_prod.bin;
+amoghmunikote/cmpunlocker's `driver/VERSION` lists `615.78.08`,
+`615.71.10`, `615.71.09`, `610.57.04`, `610.43.03`, `610.43.02`.  Very
+likely the 580.x Booter does NOT have (or has moved) the magic trigger
+`0xc0deca7e` at offsets `0xf758` / `0xf794` / `0xf7a0` / `0xf7c4` that
+cmpunlocker's crafted payload relies on, so the 0xf800 crafted bytes
+get treated as random signature data, fail verification, halt with 0x31.
+
+Shortest path to a conclusive answer and a working unlock:
+
+1. Pull `booter_load_prod.bin` (and its signature) from a working
+   `615.71.09` or `610.57.04` NVIDIA driver drop.  Replace the fork's
+   embedded binaries for the unlock pass (keep the current 580.x set for
+   the real GSP-RM bootstrap that follows).
+2. Rebuild with the swapped Booter, cold-cycle, re-read `0c8ae000`.  If
+   MBOX0 moves OFF 0x31 and onto the success path, we have our fix.
+3. If the swap also breaks the real bootstrap below, isolate the unlock
+   pass to use the 615.x Booter and swap back to 580.x for the real run.
+
+Diagnostic notes are kept in place so a future run can see the actual
+Booter return path, not just UnlockError.

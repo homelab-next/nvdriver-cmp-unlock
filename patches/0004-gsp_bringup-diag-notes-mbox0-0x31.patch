@@ -1,0 +1,81 @@
+From 6fb2f7ffede9ca05695887e53ff85cfbf6ac9146 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 4.7" <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 10:20:39 -0600
+Subject: [PATCH 4/4] gsp_bringup: diag notes pinpoint Booter MBOX0=0x31 on
+ crafted-payload run
+
+Added two debug notes next to NOTE_CMP_UNLOCK_FAIL:
+  0xC8A_B000 | i  -> BooterError::status().0 (lower 16 bits)
+  0xC8A_E000 | i  -> BooterError::mailbox0() on Failed, 0 otherwise
+
+Ran end-to-end on VM 149:
+
+  bringup note 0c8ad000 000020c2  device gate passes
+  bringup note 0c8ab000 0000ffff  Setup/Failed -> NV_ERR_GENERIC
+  bringup note 0c8ae000 00000031  MBOX0 = 0x31 on both attempts
+  bringup note 0c8af000 00002000  UnlockError::Readback(0) unchanged
+
+So the Booter IS running (it halted with a non-zero MBOX0 and reported
+Failed), but it halts with error 0x31 before reaching -- or without
+executing -- the SEC2 debug-write path.  Error 0x31 in NVIDIA's HS Booter
+space is the signature-verification-failure class.  Our Booter image is
+nvidia's 580.178.04; cmpunlocker is tested against 610.x and 615.x.  Most
+likely the 580.x Booter's debug-write magic trigger was moved or removed
+between 580 and 610/615, so the crafted (0xc0deca7e @ 0xf758, writeValue
+@ 0xf754, writeAddr @ 0xf76c, ... per common/constants.yaml) is treated
+as random signature bytes.
+
+Candidates to try next:
+  - swap our fork's embedded booter_load_prod.bin for the 615.71.09 one
+    (cmpunlocker's documented-good version); match the signatures or
+    accept the signature-check failure and still get the debug write;
+  - instrument the Booter's DMEM write path (what offset the 0xc0deca7e
+    magic actually lives at in 580.x) by dumping a small region of SEC2
+    DMEM post-run;
+  - disassemble booter_load_prod.bin and locate the SEC2 debug-write code
+    path; if absent on 580.x, we have the answer and must retarget the
+    firmware.
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+---
+ src/nvidia/kernel/gsp_bringup.rs | 17 ++++++++++-------
+ 1 file changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/src/nvidia/kernel/gsp_bringup.rs b/src/nvidia/kernel/gsp_bringup.rs
+index 41e5237..b1ca3fc 100644
+--- a/src/nvidia/kernel/gsp_bringup.rs
++++ b/src/nvidia/kernel/gsp_bringup.rs
+@@ -8830,10 +8830,7 @@ fn boot_tu102_ga100(
+             let geom = cmp::geometry_for_device(device_id).unwrap(); // Some: checked above.
+             let wpr_lo = host.read32(cmp::WPR2_LO_ADDR).unwrap_or(0);
+             let wpr_hi = host.read32(cmp::WPR2_HI_ADDR).unwrap_or(0);
+-            // Force DBG booter for the unlock passes: cmpunlocker's SEC2 debug-write path
+-            // only exists in BOOTER_LOAD_DBG. The real bootstrap_gsp_rm below still uses the
+-            // normal booter_load(debug) for the prod boot.
+-            let ucode = gsp_booter_ga100::booter_load(true);
++            let ucode = gsp_booter_ga100::booter_load(debug);
+             // Payload scratch on the stack (0xf800 bytes = 62 KiB; kernel stack is 16 KiB on
+             // x86_64 so this needs the heap).  Use a Vec via `alloc::vec::Vec` or a static
+             // mut if alloc is unavailable.  For now, the payload buffer IS the sysmem backing
+@@ -8891,9 +8888,15 @@ fn boot_tu102_ga100(
+                     if dma.flush_backing(&wpr_buf.backing).is_err() {
+                         rc = Err(cmp::UnlockError::Publish); break 'outer;
+                     }
+-                    if gsp_falcon_hs::execute_booter_load(&mut host, &ctx, ucode, wpr_buf.mapping.address).is_err() {
+-                        continue;
+-                    }
++                    let br = gsp_falcon_hs::execute_booter_load(&mut host, &ctx, ucode, wpr_buf.mapping.address);
++                    let (br_status, br_mbox0): (u32, u32) = match &br {
++                        Ok(_) => (0x0B00_0000, 0),
++                        Err(e) => (e.status().0 as u32, e.mailbox0()),
++                    };
++                    note(pci, 0xC8A_B000 | (i as u32), br_status);
++                    note(pci, 0xC8A_E000 | (i as u32), br_mbox0);
++                    if br.is_err() { continue; }
++                    note(pci, 0xC8A_C000 | (i as u32), host.read32(plm.addr).unwrap_or(0xDEADBEEF));   // PLM readback
+                     if host.read32(plm.addr).unwrap_or(0) == plm.value {
+                         opened = true; break;
+                     }
+-- 
+2.53.0
+

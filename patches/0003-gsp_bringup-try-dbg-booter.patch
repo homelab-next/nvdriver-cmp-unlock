@@ -1,7 +1,7 @@
 From 928cb91c930e464fbff52fc99fe0312f7bedb082 Mon Sep 17 00:00:00 2001
 From: "Claude Opus 4.7" <noreply@anthropic.com>
 Date: Sat, 5 Dec 2026 09:38:38 -0600
-Subject: [PATCH 3/3] gsp_bringup: approach (a) tried -- DBG booter alone does
+Subject: [PATCH 3/4] gsp_bringup: approach (a) tried -- DBG booter alone does
  not open PLM 0
 
 Changed the unlock block's `booter_load(debug)` to `booter_load(true)` so
